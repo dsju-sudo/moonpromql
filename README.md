@@ -17,8 +17,12 @@ The MoonBit cloud-native ecosystem already offers metric exposition (`moonp8s`) 
 | **Pratt Parser** | `parser.mbt` | Exact PromQL operator precedence (right-associative `^`), vector matching (`on`/`ignoring`/`group_left`/`group_right`/`bool`), pre/post `by`/`without`, range vectors `[5m]`, subqueries `[30m:1m]`, `offset` & `@` |
 | **RE2 Regex Engine** | `regex.mbt` | Pure-MoonBit full-string anchored regex matcher (`=~`, `!~`) + capture group replacement (`$1`, `$2`) for `label_replace` |
 | **In-Memory TSDB** | `tsdb.mbt` | Canonical sorted `Labels`, series selector index, and Prometheus `promqltest` shorthand loader (`0+10x5`, `_`, `100-5x4`) |
-| **Query Evaluator** | `eval.mbt` | Instant & Range evaluation, lookback delta, set ops (`and`/`or`/`unless`), 12 aggregations, 25+ core functions (`rate`/`irate`/`increase` with counter-reset extrapolation, `histogram_quantile`, `*_over_time`, `label_replace`, `label_join`, `absent`, `clamp`, `sort`, math) |
-| **Linter & Alert Engine** | `linter.mbt` | 6 production static lint checks (`COUNTER_WITHOUT_RATE`, `HISTOGRAM_MISSING_LE`, `SHORT_RATE_WINDOW`, `UNBOUNDED_REGEX`, etc.) + Prometheus `Inactive -> Pending -> Firing` alerting state machine |
+| **Query Evaluator** | `eval.mbt` | Instant & Range evaluation, lookback delta, set ops (`and`/`or`/`unless`), 12 aggregations, 35+ core functions (`rate`/`irate`/`increase` with counter-reset extrapolation, `predict_linear`, `histogram_quantile`, `quantile_over_time`, `stddev_over_time`, `label_replace`, `label_join`, `absent`, `clamp`, `sort`, trig & math) |
+| **AST Optimizer** | `optimizer.mbt` | Algebraic constant folding, identity elimination, double-negation simplification, matcher canonicalization, and structural query complexity metrics |
+| **Linter & Alert Engine** | `linter.mbt` | 10+ production static lint rules (`COUNTER_WITHOUT_RATE`, `HISTOGRAM_MISSING_LE`, `SHORT_RATE_WINDOW`, `EMPTY_SELECTOR`, `DUPLICATE_MATCHER`, `WIDE_SUBQUERY_RANGE`, `FLOAT_EXACT_EQUALITY`, etc.) + Prometheus `Inactive -> Pending -> Firing` alerting state machine |
+| **Recording Rules** | `recording.mbt` | Ordered recording rule group evaluation materializing derived metrics back into TSDB for downstream chained rules & alerts |
+| **Offline Rule Runner** | `rule_runner.mbt` | Declarative `promtool test rules`-style runner executing `input_series`, recording rules, expression assertions, and alert firing checks |
+| **Prometheus JSON API** | `json_api.mbt` | Standard Prometheus HTTP API v1 `/api/v1/query` JSON envelope serializer (`scalar`/`string`/`vector`/`matrix`) + structured lint JSON output |
 
 ## Quick Start
 
