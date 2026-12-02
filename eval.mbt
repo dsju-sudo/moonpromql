@@ -572,6 +572,85 @@ fn eval_function_call(
   if name == "time" {
     return Scalar(eval_ts_ms.to_double() / 1000.0)
   }
+  if name == "pi" {
+    return Scalar(3.141592653589793)
+  }
+  if name == "predict_linear" {
+    if args.length() != 2 {
+      raise EvalError("predict_linear() expects 2 arguments")
+    }
+    let matrix = match eval_instant(tsdb, args[0], eval_ts_ms, lookback_ms~) {
+      Matrix(m) => m
+      _ => raise EvalError("predict_linear() arg 1 must be range vector")
+    }
+    let horizon_s = match
+      eval_instant(tsdb, args[1], eval_ts_ms, lookback_ms~) {
+      Scalar(v) => v
+      _ => raise EvalError("predict_linear() arg 2 must be scalar seconds")
+    }
+    let out : Array[VectorSample] = []
+    for i = 0; i < matrix.length(); i = i + 1 {
+      let pts = matrix[i].samples
+      if pts.length() < 2 {
+        continue
+      }
+      let t_ref = eval_ts_ms.to_double() / 1000.0
+      let n = pts.length().to_double()
+      let mut sx = 0.0
+      let mut sy = 0.0
+      let mut sxx = 0.0
+      let mut sxy = 0.0
+      for j = 0; j < pts.length(); j = j + 1 {
+        let x = pts[j].ts_ms.to_double() / 1000.0 - t_ref
+        let y = pts[j].value
+        sx = sx + x
+        sy = sy + y
+        sxx = sxx + x * x
+        sxy = sxy + x * y
+      }
+      let denom = n * sxx - sx * sx
+      if denom != 0.0 {
+        let slope = (n * sxy - sx * sy) / denom
+        let intercept = (sy - slope * sx) / n
+        out.push({
+          labels: matrix[i].labels.drop("__name__"),
+          ts_ms: eval_ts_ms,
+          value: slope * horizon_s + intercept,
+        })
+      }
+    }
+    return Vector(out)
+  }
+  if name == "quantile_over_time" {
+    if args.length() != 2 {
+      raise EvalError("quantile_over_time() expects 2 arguments")
+    }
+    let q = match eval_instant(tsdb, args[0], eval_ts_ms, lookback_ms~) {
+      Scalar(v) => v
+      _ => raise EvalError("quantile_over_time() arg 1 must be scalar")
+    }
+    let matrix = match eval_instant(tsdb, args[1], eval_ts_ms, lookback_ms~) {
+      Matrix(m) => m
+      _ => raise EvalError("quantile_over_time() arg 2 must be range vector")
+    }
+    let out : Array[VectorSample] = []
+    for i = 0; i < matrix.length(); i = i + 1 {
+      let pts = matrix[i].samples
+      if pts.length() == 0 {
+        continue
+      }
+      let vals : Array[Double] = []
+      for j = 0; j < pts.length(); j = j + 1 {
+        vals.push(pts[j].value)
+      }
+      out.push({
+        labels: matrix[i].labels.drop("__name__"),
+        ts_ms: eval_ts_ms,
+        value: compute_quantile(q, vals),
+      })
+    }
+    return Vector(out)
+  }
   if name == "vector" {
     if args.length() != 1 {
       raise EvalError("vector() expects 1 argument")
@@ -641,6 +720,8 @@ fn eval_function_call(
     name == "count_over_time" ||
     name == "last_over_time" ||
     name == "present_over_time" ||
+    name == "stddev_over_time" ||
+    name == "stdvar_over_time" ||
     name == "absent_over_time" {
     if args.length() != 1 {
       raise EvalError(name + "() expects 1 range-vector argument")
@@ -778,6 +859,26 @@ fn eval_function_call(
         "count_over_time" => Some(pts.length().to_double())
         "last_over_time" => Some(pts[pts.length() - 1].value)
         "present_over_time" => Some(1.0)
+        "stddev_over_time" | "stdvar_over_time" => {
+          let mut mean = 0.0
+          for j = 0; j < pts.length(); j = j + 1 {
+            mean = mean + pts[j].value
+          }
+          mean = mean / pts.length().to_double()
+          let mut var_acc = 0.0
+          for j = 0; j < pts.length(); j = j + 1 {
+            let d = pts[j].value - mean
+            var_acc = var_acc + d * d
+          }
+          let variance = var_acc / pts.length().to_double()
+          Some(
+            if name == "stddev_over_time" {
+              variance.sqrt()
+            } else {
+              variance
+            },
+          )
+        }
         _ => None
       }
       match maybe_val {
@@ -978,7 +1079,13 @@ fn eval_function_call(
     name == "exp" ||
     name == "ln" ||
     name == "log2" ||
-    name == "log10" {
+    name == "log10" ||
+    name == "sgn" ||
+    name == "sin" ||
+    name == "cos" ||
+    name == "tan" ||
+    name == "deg" ||
+    name == "rad" {
     if args.length() < 1 {
       raise EvalError(name + "() expects at least 1 argument")
     }
@@ -1007,6 +1114,12 @@ fn eval_function_call(
         "ln" => @math.ln(x)
         "log2" => @math.log2(x)
         "log10" => @math.log10(x)
+        "sgn" => if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 }
+        "sin" => @math.sin(x)
+        "cos" => @math.cos(x)
+        "tan" => @math.tan(x)
+        "deg" => x * 180.0 / 3.141592653589793
+        "rad" => x * 3.141592653589793 / 180.0
         _ => x
       }
       out.push({
