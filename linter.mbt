@@ -29,11 +29,36 @@ fn is_counter_name(metric : String) -> Bool {
 
 ///|
 fn check_matchers(
+  metric : String,
   matchers : Array[LabelMatcher],
   findings : Array[LintFinding],
 ) -> Unit {
+  if metric == "" && matchers.length() == 0 {
+    findings.push({
+      code: "EMPTY_SELECTOR",
+      severity: Error,
+      message: "Selector '{}' has neither a metric name nor any label matchers.",
+      suggestion: "Specify a metric name or at least one non-empty label matcher.",
+    })
+  }
   for i = 0; i < matchers.length(); i = i + 1 {
     let m = matchers[i]
+    // Check duplicate matcher on same label & operator
+    for j = 0; j < i; j = j + 1 {
+      if matchers[j].name == m.name && matchers[j].op == m.op {
+        findings.push({
+          code: "DUPLICATE_MATCHER",
+          severity: Warning,
+          message: "Duplicate matcher on label '" +
+          m.name +
+          "' with operator " +
+          m.op.symbol() +
+          ".",
+          suggestion: "Consolidate duplicate label matchers or combine with regex alternation.",
+        })
+        break
+      }
+    }
     if (m.op == Re || m.op == Nre) && (m.value == ".*" || m.value == ".+") {
       findings.push({
         code: "UNBOUNDED_REGEX",
@@ -85,7 +110,7 @@ fn lint_walk(
     ParenExpr(inner) => lint_walk(inner, inside_rate_fn, findings)
     UnaryExpr(_, inner) => lint_walk(inner, inside_rate_fn, findings)
     VectorSelector(metric, matchers, _, _) => {
-      check_matchers(matchers, findings)
+      check_matchers(metric, matchers, findings)
       if !inside_rate_fn && is_counter_name(metric) {
         findings.push({
           code: "COUNTER_WITHOUT_RATE",
@@ -101,9 +126,21 @@ fn lint_walk(
         })
       }
     }
-    MatrixSelector(_, matchers, _, _, _) => check_matchers(matchers, findings)
-    SubqueryExpr(inner, _, _, _, _) =>
+    MatrixSelector(metric, matchers, _, _, _) =>
+      check_matchers(metric, matchers, findings)
+    SubqueryExpr(inner, range_ms, _, _, _) => {
+      if range_ms > 86400000L {
+        findings.push({
+          code: "WIDE_SUBQUERY_RANGE",
+          severity: Warning,
+          message: "Subquery range " +
+          format_duration(range_ms) +
+          " exceeds 24h and can cause high memory/CPU load on Prometheus.",
+          suggestion: "Use a recording rule instead of ad-hoc wide subqueries.",
+        })
+      }
       lint_walk(inner, inside_rate_fn, findings)
+    }
     BinaryExpr(op, lhs, rhs, _) => {
       if op == Div {
         match rhs {
@@ -113,6 +150,20 @@ fn lint_walk(
               severity: Error,
               message: "Division by literal 0 produces +Inf/-Inf/NaN.",
               suggestion: "Check divisor expression.",
+            })
+          _ => ()
+        }
+      }
+      if op == Eq {
+        match rhs {
+          NumberLiteral(v) if v != v.floor() =>
+            findings.push({
+              code: "FLOAT_EXACT_EQUALITY",
+              severity: Info,
+              message: "Exact equality (==) against non-integer float " +
+              v.to_string() +
+              " is fragile due to IEEE-754 rounding.",
+              suggestion: "Use a range threshold (> / <) or abs(x - target) < eps.",
             })
           _ => ()
         }
