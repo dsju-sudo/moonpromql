@@ -1,0 +1,300 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "moonpromql/moonpromql"
+
+import {
+  "moonbitlang/core/debug",
+}
+
+// Values
+pub fn eval_alert_rules(Tsdb, Array[AlertRule], Int64, Int64, Int64) -> Array[AlertStepSnapshot] raise
+
+pub fn eval_instant(Tsdb, Expr, Int64, lookback_ms? : Int64) -> Value raise EvalError
+
+pub fn eval_range(Tsdb, Expr, Int64, Int64, Int64, lookback_ms? : Int64) -> Array[MatrixSeries] raise EvalError
+
+pub fn format_duration(Int64) -> String
+
+pub fn format_expr(Expr) -> String
+
+pub fn lint_expr(Expr) -> Array[LintFinding]
+
+pub fn lint_query(String) -> Array[LintFinding] raise ParseError
+
+pub fn parse(String) -> Expr raise ParseError
+
+pub fn parse_duration_str(String) -> Int64 raise ParseError
+
+pub fn query_instant(Tsdb, String, Int64, lookback_ms? : Int64) -> Value raise
+
+pub fn regex_full_match(String, String) -> Bool
+
+pub fn regex_replace_full(String, String, String) -> String?
+
+pub fn tokenize(String) -> Array[Token] raise ParseError
+
+// Errors
+#derive(Eq, @debug.Debug)
+pub(all) suberror EvalError {
+  EvalError(String)
+}
+pub impl Show for EvalError
+
+#derive(Eq, @debug.Debug)
+pub(all) suberror ParseError {
+  ParseError(Int32, String)
+}
+pub impl Show for ParseError
+
+// Types and methods
+#derive(Eq, @debug.Debug)
+pub(all) enum AggOp {
+  Sum
+  Min
+  Max
+  Avg
+  Count
+  Stddev
+  Stdvar
+  Topk
+  Bottomk
+  Quantile
+  CountValues
+  Group
+}
+pub fn AggOp::keyword(Self) -> String
+
+#derive(Eq, @debug.Debug)
+pub(all) struct AlertInstance {
+  rule_name : String
+  labels : Labels
+  state : AlertState
+  active_since_ms : Int64
+  value : Double
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct AlertRule {
+  name : String
+  expr_str : String
+  for_ms : Int64
+  labels : Array[(String, String)]
+  annotations : Array[(String, String)]
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum AlertState {
+  Inactive
+  Pending
+  Firing
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct AlertStepSnapshot {
+  ts_ms : Int64
+  firing : Array[AlertInstance]
+  pending : Array[AlertInstance]
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum BinOp {
+  Add
+  Sub
+  Mul
+  Div
+  Mod
+  Pow
+  Eq
+  Neq
+  Lt
+  Lte
+  Gt
+  Gte
+  And
+  Or
+  Unless
+}
+pub fn BinOp::is_comparison(Self) -> Bool
+pub fn BinOp::is_set(Self) -> Bool
+pub fn BinOp::symbol(Self) -> String
+
+#derive(Eq, @debug.Debug)
+pub(all) enum Card {
+  OneToOne
+  ManyToOne
+  OneToMany
+  ManyToMany
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum Expr {
+  NumberLiteral(Double)
+  StringLiteral(String)
+  VectorSelector(String, Array[LabelMatcher], Int64, Int64?)
+  MatrixSelector(String, Array[LabelMatcher], Int64, Int64, Int64?)
+  SubqueryExpr(Expr, Int64, Int64, Int64, Int64?)
+  UnaryExpr(UnaryOp, Expr)
+  BinaryExpr(BinOp, Expr, Expr, VectorMatching)
+  AggregateExpr(AggOp, Expr, Expr?, Grouping)
+  CallExpr(String, Array[Expr])
+  ParenExpr(Expr)
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum Grouping {
+  NoGroup
+  By(Array[String])
+  Without(Array[String])
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct LabelMatcher {
+  name : String
+  op : MatchOp
+  value : String
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct LabelPair {
+  name : String
+  value : String
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Labels {
+  pairs : Array[LabelPair]
+}
+pub fn Labels::drop(Self, String) -> Self
+pub fn Labels::empty() -> Self
+pub fn Labels::from_pairs(Array[(String, String)]) -> Self
+pub fn Labels::get(Self, String) -> String
+pub fn Labels::keep_only(Self, Array[String]) -> Self
+pub fn Labels::matches(Self, String, Array[LabelMatcher]) -> Bool
+pub fn Labels::set(Self, String, String) -> Self
+pub fn Labels::signature(Self) -> String
+pub fn Labels::to_prom_string(Self) -> String
+pub fn Labels::without_names(Self, Array[String]) -> Self
+
+#derive(Eq, @debug.Debug)
+pub(all) struct LintFinding {
+  code : String
+  severity : LintSeverity
+  message : String
+  suggestion : String
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum LintSeverity {
+  Info
+  Warning
+  Error
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum MatchOp {
+  Eq
+  Neq
+  Re
+  Nre
+}
+pub fn MatchOp::symbol(Self) -> String
+
+#derive(Eq, @debug.Debug)
+pub(all) struct MatrixSeries {
+  labels : Labels
+  samples : Array[Sample]
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Sample {
+  ts_ms : Int64
+  value : Double
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Series {
+  labels : Labels
+  samples : Array[Sample]
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Token {
+  kind : TokenKind
+  pos : Int32
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum TokenKind {
+  Ident(String)
+  Number(Double)
+  Duration(Int64)
+  Str(String)
+  LParen
+  RParen
+  LBrace
+  RBrace
+  LBracket
+  RBracket
+  Comma
+  Colon
+  At
+  Add
+  Sub
+  Mul
+  Div
+  Mod
+  Pow
+  Assign
+  Eql
+  Neq
+  Lte
+  Gte
+  Lt
+  Gt
+  EqlRegex
+  NeqRegex
+  Eof
+}
+
+pub struct Tsdb {
+  series : Array[Series]
+}
+pub fn Tsdb::add_sample(Self, Labels, Int64, Double) -> Unit
+pub fn Tsdb::add_series(Self, Labels, Array[Sample]) -> Unit
+pub fn Tsdb::load_prom_series(Self, Int64, String) -> Unit raise ParseError
+pub fn Tsdb::new() -> Self
+pub fn Tsdb::select(Self, String, Array[LabelMatcher]) -> Array[Series]
+
+#derive(Eq, @debug.Debug)
+pub(all) enum UnaryOp {
+  Pos
+  Neg
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum Value {
+  Scalar(Double)
+  StrVal(String)
+  Vector(Array[VectorSample])
+  Matrix(Array[MatrixSeries])
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct VectorMatching {
+  card : Card
+  on : Bool
+  matching_labels : Array[String]
+  include_labels : Array[String]
+  return_bool : Bool
+}
+pub fn VectorMatching::default() -> Self
+
+#derive(Eq, @debug.Debug)
+pub(all) struct VectorSample {
+  labels : Labels
+  ts_ms : Int64
+  value : Double
+}
+
+// Type aliases
+
+// Traits
