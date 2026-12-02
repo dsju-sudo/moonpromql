@@ -1,11 +1,13 @@
 // Generated using `moon info`, DON'T EDIT IT
-package "moonpromql/moonpromql"
+package "dsju-sudo/moonpromql"
 
 import {
   "moonbitlang/core/debug",
 }
 
 // Values
+pub fn analyze_complexity(Expr) -> QueryComplexity
+
 pub fn eval_alert_rules(Tsdb, Array[AlertRule], Int64, Int64, Int64) -> Array[AlertStepSnapshot] raise
 
 pub fn eval_instant(Tsdb, Expr, Int64, lookback_ms? : Int64) -> Value raise EvalError
@@ -19,6 +21,8 @@ pub fn format_expr(Expr) -> String
 pub fn lint_expr(Expr) -> Array[LintFinding]
 
 pub fn lint_query(String) -> Array[LintFinding] raise ParseError
+
+pub fn optimize_expr(Expr) -> Expr
 
 pub fn parse(String) -> Expr raise ParseError
 
@@ -202,6 +206,15 @@ pub fn MatchOp::symbol(Self) -> String
 pub(all) struct MatrixSeries {
   labels : Labels
   samples : Array[Sample]
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct QueryComplexity {
+  node_count : Int32
+  max_depth : Int32
+  selector_count : Int32
+  regex_matcher_count : Int32
+  subquery_count : Int32
 }
 
 #derive(Eq, @debug.Debug)
