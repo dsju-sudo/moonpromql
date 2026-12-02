@@ -36,6 +36,8 @@ pub fn regex_full_match(String, String) -> Bool
 
 pub fn regex_replace_full(String, String, String) -> String?
 
+pub fn run_rule_test_spec(RuleTestSpec) -> RuleTestReport raise
+
 pub fn tokenize(String) -> Array[Token] raise ParseError
 
 // Errors
@@ -102,6 +104,13 @@ pub(all) struct AlertStepSnapshot {
 }
 
 #derive(Eq, @debug.Debug)
+pub(all) struct AlertTestCase {
+  eval_time_ms : Int64
+  alertname : String
+  expected_firing_count : Int32
+}
+
+#derive(Eq, @debug.Debug)
 pub(all) enum BinOp {
   Add
   Sub
@@ -132,6 +141,12 @@ pub(all) enum Card {
 }
 
 #derive(Eq, @debug.Debug)
+pub(all) struct ExpectedSample {
+  labels_prom : String
+  value : Double
+}
+
+#derive(Eq, @debug.Debug)
 pub(all) enum Expr {
   NumberLiteral(Double)
   StringLiteral(String)
@@ -143,6 +158,14 @@ pub(all) enum Expr {
   AggregateExpr(AggOp, Expr, Expr?, Grouping)
   CallExpr(String, Array[Expr])
   ParenExpr(Expr)
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct ExprTestCase {
+  expr : String
+  eval_time_ms : Int64
+  expected : Array[ExpectedSample]
+  tolerance : Double
 }
 
 #derive(Eq, @debug.Debug)
@@ -231,6 +254,25 @@ pub(all) struct RuleGroupResult {
   group_name : String
   rules_evaluated : Int32
   samples_written : Int32
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct RuleTestReport {
+  spec_name : String
+  passed : Int32
+  failed : Int32
+  failures : Array[String]
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct RuleTestSpec {
+  name : String
+  interval_ms : Int64
+  input_series : Array[String]
+  recording_rules : Array[RecordingRule]
+  alert_rules : Array[AlertRule]
+  expr_tests : Array[ExprTestCase]
+  alert_tests : Array[AlertTestCase]
 }
 
 #derive(Eq, @debug.Debug)

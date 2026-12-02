@@ -19,7 +19,7 @@ test "chained recording rules materialize derived metrics into TSDB" {
     },
     {
       record: "job:http_errors:ratio5m",
-      expr_str: "sum by (job) (rate(http_requests_total{code=\"500\"}[5m])) / job:http_requests:rate5m",
+      expr_str: "sum by (job) (rate(http_requests_total{code=\"500\"}[5m])) / on(job) job:http_requests:rate5m",
       labels: [("tier", "edge")],
     },
   ]
