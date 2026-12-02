@@ -22,6 +22,8 @@ pub fn format_expr(Expr) -> String
 
 pub fn lint_expr(Expr) -> Array[LintFinding]
 
+pub fn lint_findings_to_json(Array[LintFinding]) -> String
+
 pub fn lint_query(String) -> Array[LintFinding] raise ParseError
 
 pub fn optimize_expr(Expr) -> Expr
@@ -39,6 +41,8 @@ pub fn regex_replace_full(String, String, String) -> String?
 pub fn run_rule_test_spec(RuleTestSpec) -> RuleTestReport raise
 
 pub fn tokenize(String) -> Array[Token] raise ParseError
+
+pub fn value_to_prom_json(Value, Int64) -> String
 
 // Errors
 #derive(Eq, @debug.Debug)
