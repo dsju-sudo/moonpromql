@@ -14,6 +14,8 @@ pub fn eval_instant(Tsdb, Expr, Int64, lookback_ms? : Int64) -> Value raise Eval
 
 pub fn eval_range(Tsdb, Expr, Int64, Int64, Int64, lookback_ms? : Int64) -> Array[MatrixSeries] raise EvalError
 
+pub fn eval_recording_rules(Tsdb, String, Array[RecordingRule], Int64, Int64, Int64) -> RuleGroupResult raise
+
 pub fn format_duration(Int64) -> String
 
 pub fn format_expr(Expr) -> String
@@ -215,6 +217,20 @@ pub(all) struct QueryComplexity {
   selector_count : Int32
   regex_matcher_count : Int32
   subquery_count : Int32
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct RecordingRule {
+  record : String
+  expr_str : String
+  labels : Array[(String, String)]
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct RuleGroupResult {
+  group_name : String
+  rules_evaluated : Int32
+  samples_written : Int32
 }
 
 #derive(Eq, @debug.Debug)
