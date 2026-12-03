@@ -1,0 +1,19 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "dsju-sudo/moonpromql/web_api"
+
+// Values
+pub fn eval_promql_range_series(String, Int32, String, Int32, Int32, Int32) -> String
+
+pub fn eval_promql_series(String, Int32, String, Int32) -> String
+
+pub fn inspect_promql(String) -> String
+
+pub fn run_yaml_suite(String) -> String
+
+// Errors
+
+// Types and methods
+
+// Type aliases
+
+// Traits

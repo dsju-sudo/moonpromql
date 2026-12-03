@@ -1,0 +1,17 @@
+import {
+  "dsju-sudo/moonpromql" @promql,
+}
+
+options(
+  link: {
+    "js": {
+      "exports": [
+        "inspect_promql",
+        "eval_promql_series",
+        "eval_promql_range_series",
+        "run_yaml_suite",
+      ],
+      "format": "esm",
+    },
+  },
+)
