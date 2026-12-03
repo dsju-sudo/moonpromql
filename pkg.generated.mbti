@@ -32,11 +32,15 @@ pub fn parse(String) -> Expr raise ParseError
 
 pub fn parse_duration_str(String) -> Int64 raise ParseError
 
+pub fn parse_promtool_yaml(String) -> YamlRuleSuite raise ParseError
+
 pub fn query_instant(Tsdb, String, Int64, lookback_ms? : Int64) -> Value raise
 
 pub fn regex_full_match(String, String) -> Bool
 
 pub fn regex_replace_full(String, String, String) -> String?
+
+pub fn run_promtool_yaml(String, String) -> RuleTestReport raise
 
 pub fn run_rule_test_spec(RuleTestSpec) -> RuleTestReport raise
 
@@ -368,6 +372,25 @@ pub(all) struct VectorSample {
   labels : Labels
   ts_ms : Int64
   value : Double
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct YamlAlertExpectation {
+  alertname : String
+  eval_time_ms : Int64
+  expected_count : Int32
+  required_labels : Array[(String, String)]
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct YamlRuleSuite {
+  evaluation_interval_ms : Int64
+  series_interval_ms : Int64
+  recording_rules : Array[RecordingRule]
+  alert_rules : Array[AlertRule]
+  input_series : Array[String]
+  expr_tests : Array[ExprTestCase]
+  alert_tests : Array[YamlAlertExpectation]
 }
 
 // Type aliases
