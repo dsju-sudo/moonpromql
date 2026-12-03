@@ -562,6 +562,49 @@ fn eval_histogram_quantile(
 }
 
 ///|
+/// Convert Unix timestamp (seconds) to UTC (year, month 1..12, day 1..31,
+/// day_of_week 0=Sun..6=Sat, hour 0..23, minute 0..59, days_in_month).
+/// Uses Howard Hinnant's exact civil-from-days algorithm (zero external deps).
+fn unix_to_utc(
+  sec_f : Double,
+) -> (Int32, Int32, Int32, Int32, Int32, Int32, Int32) {
+  let sec = sec_f.floor().to_int64()
+  let mut days = sec / 86400L
+  let mut rem = sec % 86400L
+  if rem < 0L {
+    rem = rem + 86400L
+    days = days - 1L
+  }
+  let hour = (rem / 3600L).to_int()
+  let minute = (rem % 3600L / 60L).to_int()
+  // 1970-01-01 was Thursday (4)
+  let mut dow = ((days + 4L) % 7L).to_int()
+  if dow < 0 {
+    dow = dow + 7
+  }
+  let z = days + 719468L
+  let era = (if z >= 0L { z } else { z - 146096L }) / 146097L
+  let doe = z - era * 146097L
+  let yoe = (doe - doe / 1460L + doe / 36524L - doe / 146096L) / 365L
+  let mut y = (yoe + era * 400L).to_int()
+  let doy = (doe - (365L * yoe + yoe / 4L - yoe / 100L)).to_int()
+  let mp = (5 * doy + 2) / 153
+  let d = doy - (153 * mp + 2) / 5 + 1
+  let m = if mp < 10 { mp + 3 } else { mp - 9 }
+  if m <= 2 {
+    y = y + 1
+  }
+  let is_leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+  let dim = match m {
+    1 | 3 | 5 | 7 | 8 | 10 | 12 => 31
+    4 | 6 | 9 | 11 => 30
+    2 => if is_leap { 29 } else { 28 }
+    _ => 30
+  }
+  (y, m, d, dow, hour, minute, dim)
+}
+
+///|
 fn eval_function_call(
   tsdb : Tsdb,
   name : String,
@@ -574,6 +617,110 @@ fn eval_function_call(
   }
   if name == "pi" {
     return Scalar(3.141592653589793)
+  }
+  if name == "timestamp" {
+    if args.length() != 1 {
+      raise EvalError("timestamp() expects 1 argument")
+    }
+    let vec = match eval_instant(tsdb, args[0], eval_ts_ms, lookback_ms~) {
+      Vector(v) => v
+      _ => raise EvalError("timestamp() expects instant vector")
+    }
+    let out : Array[VectorSample] = []
+    for i = 0; i < vec.length(); i = i + 1 {
+      out.push({
+        labels: vec[i].labels.drop("__name__"),
+        ts_ms: eval_ts_ms,
+        value: vec[i].ts_ms.to_double() / 1000.0,
+      })
+    }
+    return Vector(out)
+  }
+  // Calendar date/time functions (0 args = current eval_ts, 1 arg = vector of unix seconds)
+  if name == "year" ||
+    name == "month" ||
+    name == "day_of_month" ||
+    name == "day_of_week" ||
+    name == "days_in_month" ||
+    name == "hour" ||
+    name == "minute" {
+    let input_samples : Array[VectorSample] = if args.length() == 0 {
+      [
+        {
+          labels: Labels::empty(),
+          ts_ms: eval_ts_ms,
+          value: eval_ts_ms.to_double() / 1000.0,
+        },
+      ]
+    } else if args.length() == 1 {
+      match eval_instant(tsdb, args[0], eval_ts_ms, lookback_ms~) {
+        Vector(v) => v
+        _ => raise EvalError(name + "() expects instant vector argument")
+      }
+    } else {
+      raise EvalError(name + "() expects 0 or 1 argument")
+    }
+    let out : Array[VectorSample] = []
+    for i = 0; i < input_samples.length(); i = i + 1 {
+      let s = input_samples[i]
+      let (y, m, d, dow, h, min, dim) = unix_to_utc(s.value)
+      let res = match name {
+        "year" => y.to_double()
+        "month" => m.to_double()
+        "day_of_month" => d.to_double()
+        "day_of_week" => dow.to_double()
+        "days_in_month" => dim.to_double()
+        "hour" => h.to_double()
+        "minute" => min.to_double()
+        _ => 0.0
+      }
+      out.push({
+        labels: s.labels.drop("__name__"),
+        ts_ms: eval_ts_ms,
+        value: res,
+      })
+    }
+    return Vector(out)
+  }
+  if name == "holt_winters" || name == "double_exponential_smoothing" {
+    if args.length() != 3 {
+      raise EvalError(name + "() expects 3 arguments: (range-vector, sf, tf)")
+    }
+    let matrix = match eval_instant(tsdb, args[0], eval_ts_ms, lookback_ms~) {
+      Matrix(m) => m
+      _ => raise EvalError(name + "() arg 1 must be range vector")
+    }
+    let sf = match eval_instant(tsdb, args[1], eval_ts_ms, lookback_ms~) {
+      Scalar(v) => v
+      _ => raise EvalError(name + "() sf must be scalar")
+    }
+    let tf = match eval_instant(tsdb, args[2], eval_ts_ms, lookback_ms~) {
+      Scalar(v) => v
+      _ => raise EvalError(name + "() tf must be scalar")
+    }
+    if sf <= 0.0 || sf >= 1.0 || tf <= 0.0 || tf >= 1.0 {
+      raise EvalError(name + "() requires 0 < sf < 1 and 0 < tf < 1")
+    }
+    let out : Array[VectorSample] = []
+    for i = 0; i < matrix.length(); i = i + 1 {
+      let pts = matrix[i].samples
+      if pts.length() < 2 {
+        continue
+      }
+      let mut s_val = pts[0].value
+      let mut b_val = pts[1].value - pts[0].value
+      for j = 1; j < pts.length(); j = j + 1 {
+        let prev_s = s_val
+        s_val = sf * pts[j].value + (1.0 - sf) * (prev_s + b_val)
+        b_val = tf * (s_val - prev_s) + (1.0 - tf) * b_val
+      }
+      out.push({
+        labels: matrix[i].labels.drop("__name__"),
+        ts_ms: eval_ts_ms,
+        value: s_val,
+      })
+    }
+    return Vector(out)
   }
   if name == "predict_linear" {
     if args.length() != 2 {
