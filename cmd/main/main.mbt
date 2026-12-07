@@ -90,28 +90,75 @@ fn main {
       _ => ()
     }
 
-    // 3. Alerting Rule State-Machine Simulation (for: 2m)
-    let rules : Array[@promql.AlertRule] = [
+    // 3. Unified Time-Series Walkthrough: Range Evaluation + `for: 2m` Alerting (Prometheus v3.0)
+    let udb = @promql.Tsdb::new()
+    udb.load_prom_series(
+      60000L, "http_requests_total{job=\"checkout\",code=\"200\"} 1000 1095 1190 1270 1365 1445 1525 1605 1700",
+    )
+    udb.load_prom_series(
+      60000L, "http_requests_total{job=\"checkout\",code=\"500\"} 100 105 110 130 135 155 175 195 200",
+    )
+    let rec : Array[@promql.RecordingRule] = [
       {
-        name: "HighErrorRate",
-        expr_str: "sum by (job) (rate(http_requests_total{code=\"500\"}[5m])) / sum by (job) (rate(http_requests_total[5m])) > 0.05",
-        for_ms: 120000L,
-        labels: [("severity", "critical")],
-        annotations: [("summary", "5xx error ratio exceeded 5%")],
+        record: "job:http_err_ratio:rate2m",
+        expr_str: "sum by (job) (rate(http_requests_total{code=\"500\"}[2m])) / sum by (job) (rate(http_requests_total[2m]))",
+        labels: [],
       },
     ]
-    let timeline = @promql.eval_alert_rules(db, rules, 300000L, 600000L, 60000L)
-    println("\n[Alert Simulation] HighErrorRate (for: 2m):")
+    let _ = @promql.eval_recording_rules(
+      udb, "checkout_slo", rec, 0L, 480000L, 60000L,
+    )
+    let range_mat = @promql.eval_range(
+      udb,
+      @promql.parse("job:http_err_ratio:rate2m"),
+      0L,
+      480000L,
+      60000L,
+    )
+    let rules : Array[@promql.AlertRule] = [
+      {
+        name: "CheckoutHighErrorRatio",
+        expr_str: "job:http_err_ratio:rate2m > 0.10",
+        for_ms: 120000L,
+        labels: [("severity", "critical")],
+        annotations: [
+          ("summary", "5xx error ratio exceeded 10% on {{ $labels.job }}"),
+        ],
+      },
+    ]
+    let timeline = @promql.eval_alert_rules(udb, rules, 0L, 480000L, 60000L)
+    println(
+      "\n[Unified Dataset] Prometheus v3.0 Range Eval (rate[2m]) + Alert (for: 2m):",
+    )
     for i = 0; i < timeline.length(); i = i + 1 {
       let snap = timeline[i]
       let min = snap.ts_ms / 60000L
+      let mut ratio_str = "no-data"
+      if range_mat.length() > 0 {
+        for k = 0; k < range_mat[0].samples.length(); k = k + 1 {
+          if range_mat[0].samples[k].ts_ms == snap.ts_ms {
+            ratio_str = range_mat[0].samples[k].value.to_string()
+          }
+        }
+      }
+      let state_str = if snap.firing.length() > 0 {
+        "FIRING  (active_since=" +
+        (snap.firing[0].active_since_ms / 60000L).to_string() +
+        "m)"
+      } else if snap.pending.length() > 0 {
+        "PENDING (active_since=" +
+        (snap.pending[0].active_since_ms / 60000L).to_string() +
+        "m)"
+      } else {
+        "INACTIVE"
+      }
       println(
         "  t=" +
         min.to_string() +
-        "m => pending=" +
-        snap.pending.length().to_string() +
-        ", firing=" +
-        snap.firing.length().to_string(),
+        "m | ratio2m=" +
+        ratio_str +
+        " | alert=" +
+        state_str,
       )
     }
   } catch {

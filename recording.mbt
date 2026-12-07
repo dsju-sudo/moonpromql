@@ -31,12 +31,23 @@ pub fn eval_recording_rules(
   start_ms : Int64,
   end_ms : Int64,
   step_ms : Int64,
+  lookback_ms~ : Int64 = 300000L,
+  range_mode~ : RangeMode = PromV3LeftOpen,
 ) -> RuleGroupResult raise {
   let mut total_written = 0
   for r = 0; r < rules.length(); r = r + 1 {
     let rule = rules[r]
     let ast = parse(rule.expr_str)
-    let series_list = eval_range(tsdb, ast, start_ms, end_ms, step_ms)
+    let series_list = eval_range(
+      tsdb,
+      ast,
+      start_ms,
+      end_ms,
+      step_ms,
+      lookback_ms~,
+      eval_interval_ms=step_ms,
+      range_mode~,
+    )
     for i = 0; i < series_list.length(); i = i + 1 {
       let s = series_list[i]
       let mut lbls = s.labels.set("__name__", rule.record)

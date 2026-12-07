@@ -79,11 +79,10 @@ pub fn value_to_prom_json(val : Value, ts_ms : Int64) -> String {
           buf.write_char(',')
         }
         let s = vs[i]
-        let s_ts = (s.ts_ms.to_double() / 1000.0).to_string()
         buf.write_string("{\"metric\":")
         buf.write_string(json_labels(s.labels))
         buf.write_string(",\"value\":[")
-        buf.write_string(s_ts)
+        buf.write_string(ts_sec)
         buf.write_char(',')
         buf.write_string(json_prom_float(s.value))
         buf.write_string("]}")

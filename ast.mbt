@@ -250,13 +250,25 @@ fn escape_string(s : String) -> String {
 }
 
 ///|
+/// Internal sentinel values encoding `@ start()` and `@ end()` inside `at_ms : Int64?`.
+let at_start_sentinel : Int64 = -9223372036854775807L
+
+///|
+let at_end_sentinel : Int64 = -9223372036854775806L
+
+///|
 fn format_modifiers(offset_ms : Int64, at_ms : Int64?) -> String {
   let buf = StringBuilder()
   match at_ms {
-    Some(ts) => {
-      buf.write_string(" @ ")
-      buf.write_string((ts / 1000L).to_string())
-    }
+    Some(ts) =>
+      if ts == at_start_sentinel {
+        buf.write_string(" @ start()")
+      } else if ts == at_end_sentinel {
+        buf.write_string(" @ end()")
+      } else {
+        buf.write_string(" @ ")
+        buf.write_string((ts / 1000L).to_string())
+      }
     None => ()
   }
   if offset_ms != 0L {

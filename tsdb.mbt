@@ -171,6 +171,30 @@ pub fn Labels::matches(
 }
 
 ///|
+/// Parse a Prometheus metric/label selector string like `up{job="api",code="200"}`,
+/// `{job="api"}`, or `{}` into canonical sorted `Labels`.
+pub fn Labels::from_prom_selector(raw : String) -> Labels raise ParseError {
+  let s = raw.trim().to_owned()
+  if s == "" || s == "{}" {
+    return Labels::empty()
+  }
+  let expr = parse(s)
+  match expr {
+    VectorSelector(metric, matchers, _, _) => {
+      let pairs : Array[(String, String)] = []
+      if metric != "" {
+        pairs.push(("__name__", metric))
+      }
+      for i = 0; i < matchers.length(); i = i + 1 {
+        pairs.push((matchers[i].name, matchers[i].value))
+      }
+      Labels::from_pairs(pairs)
+    }
+    _ => raise ParseError(0, "invalid label selector: " + raw)
+  }
+}
+
+///|
 #derive(Eq, Debug)
 pub(all) struct Sample {
   ts_ms : Int64
@@ -182,6 +206,7 @@ pub(all) struct Sample {
 pub(all) struct Series {
   labels : Labels
   samples : Array[Sample]
+  stale_ts : Array[Int64]
 }
 
 ///|
@@ -195,24 +220,72 @@ pub fn Tsdb::new() -> Tsdb {
 }
 
 ///|
+fn upsert_samples(target : Array[Sample], incoming : Array[Sample]) -> Unit {
+  for j = 0; j < incoming.length(); j = j + 1 {
+    let pt = incoming[j]
+    let mut replaced = false
+    for k = 0; k < target.length(); k = k + 1 {
+      if target[k].ts_ms == pt.ts_ms {
+        target[k] = pt
+        replaced = true
+        break
+      }
+    }
+    if !replaced {
+      target.push(pt)
+    }
+  }
+  target.sort_by(fn(a, b) { a.ts_ms.compare(b.ts_ms) })
+}
+
+///|
+fn upsert_stale_ts(target : Array[Int64], incoming : Array[Int64]) -> Unit {
+  for j = 0; j < incoming.length(); j = j + 1 {
+    let ts = incoming[j]
+    if !target.contains(ts) {
+      target.push(ts)
+    }
+  }
+  target.sort_by(fn(a, b) { a.compare(b) })
+}
+
+///|
 pub fn Tsdb::add_series(
   self : Tsdb,
   labels : Labels,
   samples : Array[Sample],
 ) -> Unit {
-  let sorted = samples.copy()
-  sorted.sort_by(fn(a, b) { a.ts_ms.compare(b.ts_ms) })
+  let dedup : Array[Sample] = []
+  upsert_samples(dedup, samples)
   let sig = labels.signature()
   for i = 0; i < self.series.length(); i = i + 1 {
     if self.series[i].labels.signature() == sig {
-      for j = 0; j < sorted.length(); j = j + 1 {
-        self.series[i].samples.push(sorted[j])
-      }
-      self.series[i].samples.sort_by(fn(a, b) { a.ts_ms.compare(b.ts_ms) })
+      upsert_samples(self.series[i].samples, dedup)
       return
     }
   }
-  self.series.push({ labels, samples: sorted, })
+  self.series.push({ labels, samples: dedup, stale_ts: [], })
+}
+
+///|
+pub fn Tsdb::add_stale_markers(
+  self : Tsdb,
+  labels : Labels,
+  markers : Array[Int64],
+) -> Unit {
+  if markers.length() == 0 {
+    return
+  }
+  let dedup : Array[Int64] = []
+  upsert_stale_ts(dedup, markers)
+  let sig = labels.signature()
+  for i = 0; i < self.series.length(); i = i + 1 {
+    if self.series[i].labels.signature() == sig {
+      upsert_stale_ts(self.series[i].stale_ts, dedup)
+      return
+    }
+  }
+  self.series.push({ labels, samples: [], stale_ts: dedup, })
 }
 
 ///|
@@ -339,6 +412,7 @@ pub fn Tsdb::load_prom_series(
 
   let tokens = split_ws(values_str)
   let samples : Array[Sample] = []
+  let stale_markers : Array[Int64] = []
   let mut step_idx = 0L
   for i = 0; i < tokens.length(); i = i + 1 {
     let tok = tokens[i]
@@ -351,11 +425,25 @@ pub fn Tsdb::load_prom_series(
       step_idx = step_idx + count.to_int64()
       continue
     }
+    if tok == "stale" {
+      stale_markers.push(step_idx * interval_ms)
+      step_idx = step_idx + 1L
+      continue
+    }
+    if tok.has_prefix("stalex") {
+      let count = parse_uint_str(String::from_array(tok.to_array()[6:]))
+      for k = 0; k < count; k = k + 1 {
+        stale_markers.push(step_idx * interval_ms)
+        step_idx = step_idx + 1L
+      }
+      continue
+    }
     // Check shorthand: base+delta x count or base-delta x count or base x count
+    // Note: in promtool series notation, `0x5` is `0+0x5` (zero repeated 5+1 times).
     let tc = tok.to_array()
     let mut x_pos = -1
     for j = 0; j < tc.length(); j = j + 1 {
-      if tc[j] == 'x' && !(j == 1 && tc[0] == '0') {
+      if tc[j] == 'x' {
         x_pos = j
         break
       }
@@ -400,5 +488,10 @@ pub fn Tsdb::load_prom_series(
       step_idx = step_idx + 1L
     }
   }
-  self.add_series(labels, samples)
+  if samples.length() > 0 || stale_markers.length() == 0 {
+    self.add_series(labels, samples)
+  }
+  if stale_markers.length() > 0 {
+    self.add_stale_markers(labels, stale_markers)
+  }
 }

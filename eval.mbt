@@ -1,9 +1,113 @@
 ///|
-/// Full PromQL Instant & Range Query Evaluator.
-/// Implements Prometheus lookback delta, offset/@ modifiers, scalar/vector
-/// binary operations with vector matching (on/ignoring/group_left/group_right/bool),
-/// set ops (and/or/unless), 12 aggregations, and 25+ core PromQL functions
-/// (including rate/irate/increase with counter reset extrapolation & histogram_quantile).
+/// Full PromQL Instant & Range Query Evaluator (Targeting Prometheus v3.0 PromQL Specification).
+/// Implements Prometheus v3.0 left-open, right-closed `(start, end]` range/lookback/subquery
+/// boundary semantics by default (with explicit `RangeMode::PromV2Closed` opt-in for v2.53 LTS),
+/// epoch-aligned subquery stepping, offset/@ modifiers, vector matching, 12 aggregations,
+/// and 45+ core PromQL functions.
+
+///|
+/// Controls range-vector, lookback-delta, and subquery boundary inclusion:
+/// - `PromV3LeftOpen` (default): Prometheus v3.0+ left-open, right-closed `(start, end]`
+/// - `PromV2Closed`: Legacy Prometheus v2.x (`<= v2.55`) closed `[start, end]`
+#derive(Eq, Debug)
+pub(all) enum RangeMode {
+  PromV3LeftOpen
+  PromV2Closed
+}
+
+///|
+///Smallest integer multiple of `step` that is `>= ts` (handles negative timestamps).
+fn ceil_to_step(ts : Int64, step : Int64) -> Int64 {
+  let rem = ts % step
+  if rem == 0L {
+    ts
+  } else if rem > 0L {
+    ts + (step - rem)
+  } else {
+    ts - rem
+  }
+}
+
+///|
+let unset_bound_sentinel : Int64 = -9223372036854775808L
+
+///|
+fn resolve_at_ts(
+  at_ms : Int64?,
+  eval_ts_ms : Int64,
+  query_start_ms : Int64,
+  query_end_ms : Int64,
+) -> Int64 {
+  let eff_start = if query_start_ms == unset_bound_sentinel {
+    eval_ts_ms
+  } else {
+    query_start_ms
+  }
+  let eff_end = if query_end_ms == unset_bound_sentinel {
+    eval_ts_ms
+  } else {
+    query_end_ms
+  }
+  match at_ms {
+    Some(t) =>
+      if t == at_start_sentinel {
+        eff_start
+      } else if t == at_end_sentinel {
+        eff_end
+      } else {
+        t
+      }
+    None => eval_ts_ms
+  }
+}
+
+///|
+fn range_bounds_for_expr(
+  arg : Expr,
+  eval_ts_ms : Int64,
+  query_start_ms : Int64,
+  query_end_ms : Int64,
+) -> (Int64, Int64) {
+  match arg {
+    MatrixSelector(_, _, range_ms, offset_ms, at_ms) => {
+      let base_ts = resolve_at_ts(
+        at_ms, eval_ts_ms, query_start_ms, query_end_ms,
+      )
+      let end_ts = base_ts - offset_ms
+      (end_ts - range_ms, end_ts)
+    }
+    SubqueryExpr(_, range_ms, _, offset_ms, at_ms) => {
+      let base_ts = resolve_at_ts(
+        at_ms, eval_ts_ms, query_start_ms, query_end_ms,
+      )
+      let end_ts = base_ts - offset_ms
+      (end_ts - range_ms, end_ts)
+    }
+    ParenExpr(inner) =>
+      range_bounds_for_expr(inner, eval_ts_ms, query_start_ms, query_end_ms)
+    _ => (eval_ts_ms, eval_ts_ms)
+  }
+}
+
+///|
+/// Extract exact equality matchers (`=`, excluding `__name__`) for `absent()` and `absent_over_time()`,
+/// matching Prometheus `createLabelsForAbsentFunction`.
+fn absent_labels_from_arg(arg : Expr) -> Labels {
+  match arg {
+    VectorSelector(_, matchers, _, _) | MatrixSelector(_, matchers, _, _, _) => {
+      let pairs : Array[(String, String)] = []
+      for i = 0; i < matchers.length(); i = i + 1 {
+        if matchers[i].op == Eq && matchers[i].name != "__name__" {
+          pairs.push((matchers[i].name, matchers[i].value))
+        }
+      }
+      Labels::from_pairs(pairs)
+    }
+    SubqueryExpr(inner, _, _, _, _) | ParenExpr(inner) =>
+      absent_labels_from_arg(inner)
+    _ => Labels::empty()
+  }
+}
 
 ///|
 #derive(Eq, Debug)
@@ -326,7 +430,7 @@ fn eval_aggregation(
       Min => {
         let mut best = vals[0]
         for i = 1; i < vals.length(); i = i + 1 {
-          if vals[i] < best {
+          if best.is_nan() || (!vals[i].is_nan() && vals[i] < best) {
             best = vals[i]
           }
         }
@@ -335,7 +439,7 @@ fn eval_aggregation(
       Max => {
         let mut best = vals[0]
         for i = 1; i < vals.length(); i = i + 1 {
-          if vals[i] > best {
+          if best.is_nan() || (!vals[i].is_nan() && vals[i] > best) {
             best = vals[i]
           }
         }
@@ -417,14 +521,17 @@ fn eval_aggregation(
 
 ///|
 /// Prometheus extrapolated rate / increase / delta calculation with counter reset detection.
+/// Uses exact selector `[range_start_ms, range_end_ms]` boundaries so `offset` and `@`
+/// modifiers extrapolate identically to upstream Prometheus `promql/functions.go`.
 fn extrapolated_rate(
   samples : Array[Sample],
-  range_ms : Int64,
-  eval_ts_ms : Int64,
+  range_start_ms : Int64,
+  range_end_ms : Int64,
   is_counter : Bool,
   is_rate : Bool,
 ) -> Double? {
-  if samples.length() < 2 {
+  let range_ms = range_end_ms - range_start_ms
+  if samples.length() < 2 || range_ms <= 0L {
     return None
   }
   let first = samples[0]
@@ -440,14 +547,20 @@ fn extrapolated_rate(
     result_val = result_val + correction
   }
 
-  let range_start = eval_ts_ms - range_ms
   let sampled_interval = (last.ts_ms - first.ts_ms).to_double() / 1000.0
   if sampled_interval <= 0.0 {
     return None
   }
   let avg_interval = sampled_interval / (samples.length() - 1).to_double()
-  let duration_to_start = (first.ts_ms - range_start).to_double() / 1000.0
-  let duration_to_end = (eval_ts_ms - last.ts_ms).to_double() / 1000.0
+  let mut duration_to_start = (first.ts_ms - range_start_ms).to_double() /
+    1000.0
+  let mut duration_to_end = (range_end_ms - last.ts_ms).to_double() / 1000.0
+  if duration_to_start < 0.0 {
+    duration_to_start = 0.0
+  }
+  if duration_to_end < 0.0 {
+    duration_to_end = 0.0
+  }
   let extrapolate_threshold = avg_interval * 1.1
 
   let mut ext_to_start = duration_to_start
@@ -611,6 +724,10 @@ fn eval_function_call(
   args : Array[Expr],
   eval_ts_ms : Int64,
   lookback_ms : Int64,
+  eval_interval_ms : Int64,
+  range_mode : RangeMode,
+  q_start_ms : Int64,
+  q_end_ms : Int64,
 ) -> Value raise EvalError {
   if name == "time" {
     return Scalar(eval_ts_ms.to_double() / 1000.0)
@@ -622,7 +739,17 @@ fn eval_function_call(
     if args.length() != 1 {
       raise EvalError("timestamp() expects 1 argument")
     }
-    let vec = match eval_instant(tsdb, args[0], eval_ts_ms, lookback_ms~) {
+    let vec = match
+      eval_instant_ctx(
+        tsdb,
+        args[0],
+        eval_ts_ms,
+        lookback_ms,
+        eval_interval_ms,
+        range_mode,
+        q_start_ms,
+        q_end_ms,
+      ) {
       Vector(v) => v
       _ => raise EvalError("timestamp() expects instant vector")
     }
@@ -653,7 +780,15 @@ fn eval_function_call(
         },
       ]
     } else if args.length() == 1 {
-      match eval_instant(tsdb, args[0], eval_ts_ms, lookback_ms~) {
+      match
+        eval_instant(
+          tsdb,
+          args[0],
+          eval_ts_ms,
+          lookback_ms~,
+          eval_interval_ms~,
+          range_mode~,
+        ) {
         Vector(v) => v
         _ => raise EvalError(name + "() expects instant vector argument")
       }
@@ -686,15 +821,45 @@ fn eval_function_call(
     if args.length() != 3 {
       raise EvalError(name + "() expects 3 arguments: (range-vector, sf, tf)")
     }
-    let matrix = match eval_instant(tsdb, args[0], eval_ts_ms, lookback_ms~) {
+    let matrix = match
+      eval_instant_ctx(
+        tsdb,
+        args[0],
+        eval_ts_ms,
+        lookback_ms,
+        eval_interval_ms,
+        range_mode,
+        q_start_ms,
+        q_end_ms,
+      ) {
       Matrix(m) => m
       _ => raise EvalError(name + "() arg 1 must be range vector")
     }
-    let sf = match eval_instant(tsdb, args[1], eval_ts_ms, lookback_ms~) {
+    let sf = match
+      eval_instant_ctx(
+        tsdb,
+        args[1],
+        eval_ts_ms,
+        lookback_ms,
+        eval_interval_ms,
+        range_mode,
+        q_start_ms,
+        q_end_ms,
+      ) {
       Scalar(v) => v
       _ => raise EvalError(name + "() sf must be scalar")
     }
-    let tf = match eval_instant(tsdb, args[2], eval_ts_ms, lookback_ms~) {
+    let tf = match
+      eval_instant_ctx(
+        tsdb,
+        args[2],
+        eval_ts_ms,
+        lookback_ms,
+        eval_interval_ms,
+        range_mode,
+        q_start_ms,
+        q_end_ms,
+      ) {
       Scalar(v) => v
       _ => raise EvalError(name + "() tf must be scalar")
     }
@@ -726,12 +891,31 @@ fn eval_function_call(
     if args.length() != 2 {
       raise EvalError("predict_linear() expects 2 arguments")
     }
-    let matrix = match eval_instant(tsdb, args[0], eval_ts_ms, lookback_ms~) {
+    let matrix = match
+      eval_instant_ctx(
+        tsdb,
+        args[0],
+        eval_ts_ms,
+        lookback_ms,
+        eval_interval_ms,
+        range_mode,
+        q_start_ms,
+        q_end_ms,
+      ) {
       Matrix(m) => m
       _ => raise EvalError("predict_linear() arg 1 must be range vector")
     }
     let horizon_s = match
-      eval_instant(tsdb, args[1], eval_ts_ms, lookback_ms~) {
+      eval_instant_ctx(
+        tsdb,
+        args[1],
+        eval_ts_ms,
+        lookback_ms,
+        eval_interval_ms,
+        range_mode,
+        q_start_ms,
+        q_end_ms,
+      ) {
       Scalar(v) => v
       _ => raise EvalError("predict_linear() arg 2 must be scalar seconds")
     }
@@ -772,11 +956,31 @@ fn eval_function_call(
     if args.length() != 2 {
       raise EvalError("quantile_over_time() expects 2 arguments")
     }
-    let q = match eval_instant(tsdb, args[0], eval_ts_ms, lookback_ms~) {
+    let q = match
+      eval_instant_ctx(
+        tsdb,
+        args[0],
+        eval_ts_ms,
+        lookback_ms,
+        eval_interval_ms,
+        range_mode,
+        q_start_ms,
+        q_end_ms,
+      ) {
       Scalar(v) => v
       _ => raise EvalError("quantile_over_time() arg 1 must be scalar")
     }
-    let matrix = match eval_instant(tsdb, args[1], eval_ts_ms, lookback_ms~) {
+    let matrix = match
+      eval_instant_ctx(
+        tsdb,
+        args[1],
+        eval_ts_ms,
+        lookback_ms,
+        eval_interval_ms,
+        range_mode,
+        q_start_ms,
+        q_end_ms,
+      ) {
       Matrix(m) => m
       _ => raise EvalError("quantile_over_time() arg 2 must be range vector")
     }
@@ -802,7 +1006,17 @@ fn eval_function_call(
     if args.length() != 1 {
       raise EvalError("vector() expects 1 argument")
     }
-    match eval_instant(tsdb, args[0], eval_ts_ms, lookback_ms~) {
+    match
+      eval_instant_ctx(
+        tsdb,
+        args[0],
+        eval_ts_ms,
+        lookback_ms,
+        eval_interval_ms,
+        range_mode,
+        q_start_ms,
+        q_end_ms,
+      ) {
       Scalar(v) =>
         return Vector([
           { labels: Labels::empty(), ts_ms: eval_ts_ms, value: v, },
@@ -814,7 +1028,17 @@ fn eval_function_call(
     if args.length() != 1 {
       raise EvalError("scalar() expects 1 argument")
     }
-    match eval_instant(tsdb, args[0], eval_ts_ms, lookback_ms~) {
+    match
+      eval_instant_ctx(
+        tsdb,
+        args[0],
+        eval_ts_ms,
+        lookback_ms,
+        eval_interval_ms,
+        range_mode,
+        q_start_ms,
+        q_end_ms,
+      ) {
       Vector(v) =>
         if v.length() == 1 {
           return Scalar(v[0].value)
@@ -828,23 +1052,22 @@ fn eval_function_call(
     if args.length() != 1 {
       raise EvalError("absent() expects 1 argument")
     }
-    match eval_instant(tsdb, args[0], eval_ts_ms, lookback_ms~) {
+    match
+      eval_instant_ctx(
+        tsdb,
+        args[0],
+        eval_ts_ms,
+        lookback_ms,
+        eval_interval_ms,
+        range_mode,
+        q_start_ms,
+        q_end_ms,
+      ) {
       Vector(v) =>
         if v.length() > 0 {
           return Vector([])
         } else {
-          let lbls = match args[0] {
-            VectorSelector(_, matchers, _, _) => {
-              let pairs : Array[(String, String)] = []
-              for i = 0; i < matchers.length(); i = i + 1 {
-                if matchers[i].op == Eq && matchers[i].name != "__name__" {
-                  pairs.push((matchers[i].name, matchers[i].value))
-                }
-              }
-              Labels::from_pairs(pairs)
-            }
-            _ => Labels::empty()
-          }
+          let lbls = absent_labels_from_arg(args[0])
           return Vector([{ labels: lbls, ts_ms: eval_ts_ms, value: 1.0, }])
         }
       _ => raise EvalError("absent() expects instant vector")
@@ -873,12 +1096,23 @@ fn eval_function_call(
     if args.length() != 1 {
       raise EvalError(name + "() expects 1 range-vector argument")
     }
-    let range_ms = match args[0] {
-      MatrixSelector(_, _, r, _, _) => r
-      SubqueryExpr(_, r, _, _, _) => r
-      _ => 0L
-    }
-    let matrix = match eval_instant(tsdb, args[0], eval_ts_ms, lookback_ms~) {
+    let (range_start_ms, range_end_ms) = range_bounds_for_expr(
+      args[0],
+      eval_ts_ms,
+      q_start_ms,
+      q_end_ms,
+    )
+    let matrix = match
+      eval_instant_ctx(
+        tsdb,
+        args[0],
+        eval_ts_ms,
+        lookback_ms,
+        eval_interval_ms,
+        range_mode,
+        q_start_ms,
+        q_end_ms,
+      ) {
       Matrix(m) => m
       _ => raise EvalError(name + "() requires a range vector")
     }
@@ -886,9 +1120,8 @@ fn eval_function_call(
       if matrix.length() > 0 {
         return Vector([])
       }
-      return Vector([
-        { labels: Labels::empty(), ts_ms: eval_ts_ms, value: 1.0, },
-      ])
+      let lbls = absent_labels_from_arg(args[0])
+      return Vector([{ labels: lbls, ts_ms: eval_ts_ms, value: 1.0, }])
     }
 
     let out : Array[VectorSample] = []
@@ -900,9 +1133,12 @@ fn eval_function_call(
       }
       let out_lbl = s.labels.drop("__name__")
       let maybe_val : Double? = match name {
-        "rate" => extrapolated_rate(pts, range_ms, eval_ts_ms, true, true)
-        "increase" => extrapolated_rate(pts, range_ms, eval_ts_ms, true, false)
-        "delta" => extrapolated_rate(pts, range_ms, eval_ts_ms, false, false)
+        "rate" =>
+          extrapolated_rate(pts, range_start_ms, range_end_ms, true, true)
+        "increase" =>
+          extrapolated_rate(pts, range_start_ms, range_end_ms, true, false)
+        "delta" =>
+          extrapolated_rate(pts, range_start_ms, range_end_ms, false, false)
         "irate" =>
           if pts.length() < 2 {
             None
@@ -988,7 +1224,7 @@ fn eval_function_call(
         "min_over_time" => {
           let mut best = pts[0].value
           for j = 1; j < pts.length(); j = j + 1 {
-            if pts[j].value < best {
+            if best.is_nan() || (!pts[j].value.is_nan() && pts[j].value < best) {
               best = pts[j].value
             }
           }
@@ -997,7 +1233,7 @@ fn eval_function_call(
         "max_over_time" => {
           let mut best = pts[0].value
           for j = 1; j < pts.length(); j = j + 1 {
-            if pts[j].value > best {
+            if best.is_nan() || (!pts[j].value.is_nan() && pts[j].value > best) {
               best = pts[j].value
             }
           }
@@ -1041,11 +1277,31 @@ fn eval_function_call(
     if args.length() != 2 {
       raise EvalError("histogram_quantile() expects 2 arguments")
     }
-    let q = match eval_instant(tsdb, args[0], eval_ts_ms, lookback_ms~) {
+    let q = match
+      eval_instant_ctx(
+        tsdb,
+        args[0],
+        eval_ts_ms,
+        lookback_ms,
+        eval_interval_ms,
+        range_mode,
+        q_start_ms,
+        q_end_ms,
+      ) {
       Scalar(v) => v
       _ => raise EvalError("histogram_quantile() first arg must be scalar")
     }
-    let vec = match eval_instant(tsdb, args[1], eval_ts_ms, lookback_ms~) {
+    let vec = match
+      eval_instant_ctx(
+        tsdb,
+        args[1],
+        eval_ts_ms,
+        lookback_ms,
+        eval_interval_ms,
+        range_mode,
+        q_start_ms,
+        q_end_ms,
+      ) {
       Vector(v) => v
       _ =>
         raise EvalError(
@@ -1060,15 +1316,45 @@ fn eval_function_call(
     if args.length() != 3 {
       raise EvalError("clamp() expects 3 arguments")
     }
-    let vec = match eval_instant(tsdb, args[0], eval_ts_ms, lookback_ms~) {
+    let vec = match
+      eval_instant_ctx(
+        tsdb,
+        args[0],
+        eval_ts_ms,
+        lookback_ms,
+        eval_interval_ms,
+        range_mode,
+        q_start_ms,
+        q_end_ms,
+      ) {
       Vector(v) => v
       _ => raise EvalError("clamp() expects instant vector")
     }
-    let lo = match eval_instant(tsdb, args[1], eval_ts_ms, lookback_ms~) {
+    let lo = match
+      eval_instant_ctx(
+        tsdb,
+        args[1],
+        eval_ts_ms,
+        lookback_ms,
+        eval_interval_ms,
+        range_mode,
+        q_start_ms,
+        q_end_ms,
+      ) {
       Scalar(v) => v
       _ => raise EvalError("clamp() min must be scalar")
     }
-    let hi = match eval_instant(tsdb, args[2], eval_ts_ms, lookback_ms~) {
+    let hi = match
+      eval_instant_ctx(
+        tsdb,
+        args[2],
+        eval_ts_ms,
+        lookback_ms,
+        eval_interval_ms,
+        range_mode,
+        q_start_ms,
+        q_end_ms,
+      ) {
       Scalar(v) => v
       _ => raise EvalError("clamp() max must be scalar")
     }
@@ -1093,11 +1379,31 @@ fn eval_function_call(
     if args.length() != 2 {
       raise EvalError(name + "() expects 2 arguments")
     }
-    let vec = match eval_instant(tsdb, args[0], eval_ts_ms, lookback_ms~) {
+    let vec = match
+      eval_instant_ctx(
+        tsdb,
+        args[0],
+        eval_ts_ms,
+        lookback_ms,
+        eval_interval_ms,
+        range_mode,
+        q_start_ms,
+        q_end_ms,
+      ) {
       Vector(v) => v
       _ => raise EvalError(name + "() expects instant vector")
     }
-    let bound = match eval_instant(tsdb, args[1], eval_ts_ms, lookback_ms~) {
+    let bound = match
+      eval_instant_ctx(
+        tsdb,
+        args[1],
+        eval_ts_ms,
+        lookback_ms,
+        eval_interval_ms,
+        range_mode,
+        q_start_ms,
+        q_end_ms,
+      ) {
       Scalar(v) => v
       _ => raise EvalError(name + "() bound must be scalar")
     }
@@ -1128,23 +1434,73 @@ fn eval_function_call(
     if args.length() != 5 {
       raise EvalError("label_replace() expects 5 arguments")
     }
-    let vec = match eval_instant(tsdb, args[0], eval_ts_ms, lookback_ms~) {
+    let vec = match
+      eval_instant_ctx(
+        tsdb,
+        args[0],
+        eval_ts_ms,
+        lookback_ms,
+        eval_interval_ms,
+        range_mode,
+        q_start_ms,
+        q_end_ms,
+      ) {
       Vector(v) => v
       _ => raise EvalError("label_replace() arg 1 must be instant vector")
     }
-    let dst = match eval_instant(tsdb, args[1], eval_ts_ms, lookback_ms~) {
+    let dst = match
+      eval_instant_ctx(
+        tsdb,
+        args[1],
+        eval_ts_ms,
+        lookback_ms,
+        eval_interval_ms,
+        range_mode,
+        q_start_ms,
+        q_end_ms,
+      ) {
       StrVal(s) => s
       _ => raise EvalError("label_replace() dst_label must be string")
     }
-    let rep = match eval_instant(tsdb, args[2], eval_ts_ms, lookback_ms~) {
+    let rep = match
+      eval_instant_ctx(
+        tsdb,
+        args[2],
+        eval_ts_ms,
+        lookback_ms,
+        eval_interval_ms,
+        range_mode,
+        q_start_ms,
+        q_end_ms,
+      ) {
       StrVal(s) => s
       _ => raise EvalError("label_replace() replacement must be string")
     }
-    let src = match eval_instant(tsdb, args[3], eval_ts_ms, lookback_ms~) {
+    let src = match
+      eval_instant_ctx(
+        tsdb,
+        args[3],
+        eval_ts_ms,
+        lookback_ms,
+        eval_interval_ms,
+        range_mode,
+        q_start_ms,
+        q_end_ms,
+      ) {
       StrVal(s) => s
       _ => raise EvalError("label_replace() src_label must be string")
     }
-    let pat = match eval_instant(tsdb, args[4], eval_ts_ms, lookback_ms~) {
+    let pat = match
+      eval_instant_ctx(
+        tsdb,
+        args[4],
+        eval_ts_ms,
+        lookback_ms,
+        eval_interval_ms,
+        range_mode,
+        q_start_ms,
+        q_end_ms,
+      ) {
       StrVal(s) => s
       _ => raise EvalError("label_replace() regex must be string")
     }
@@ -1156,7 +1512,7 @@ fn eval_function_call(
         Some(v) => s.labels.set(dst, v)
         None => s.labels
       }
-      out.push({ labels: new_lbls, ts_ms: s.ts_ms, value: s.value, })
+      out.push({ labels: new_lbls, ts_ms: eval_ts_ms, value: s.value, })
     }
     return Vector(out)
   }
@@ -1166,21 +1522,61 @@ fn eval_function_call(
     if args.length() < 4 {
       raise EvalError("label_join() expects at least 4 arguments")
     }
-    let vec = match eval_instant(tsdb, args[0], eval_ts_ms, lookback_ms~) {
+    let vec = match
+      eval_instant_ctx(
+        tsdb,
+        args[0],
+        eval_ts_ms,
+        lookback_ms,
+        eval_interval_ms,
+        range_mode,
+        q_start_ms,
+        q_end_ms,
+      ) {
       Vector(v) => v
       _ => raise EvalError("label_join() arg 1 must be instant vector")
     }
-    let dst = match eval_instant(tsdb, args[1], eval_ts_ms, lookback_ms~) {
+    let dst = match
+      eval_instant_ctx(
+        tsdb,
+        args[1],
+        eval_ts_ms,
+        lookback_ms,
+        eval_interval_ms,
+        range_mode,
+        q_start_ms,
+        q_end_ms,
+      ) {
       StrVal(s) => s
       _ => raise EvalError("label_join() dst_label must be string")
     }
-    let sep = match eval_instant(tsdb, args[2], eval_ts_ms, lookback_ms~) {
+    let sep = match
+      eval_instant_ctx(
+        tsdb,
+        args[2],
+        eval_ts_ms,
+        lookback_ms,
+        eval_interval_ms,
+        range_mode,
+        q_start_ms,
+        q_end_ms,
+      ) {
       StrVal(s) => s
       _ => raise EvalError("label_join() separator must be string")
     }
     let srcs : Array[String] = []
     for k = 3; k < args.length(); k = k + 1 {
-      match eval_instant(tsdb, args[k], eval_ts_ms, lookback_ms~) {
+      match
+        eval_instant_ctx(
+          tsdb,
+          args[k],
+          eval_ts_ms,
+          lookback_ms,
+          eval_interval_ms,
+          range_mode,
+          q_start_ms,
+          q_end_ms,
+        ) {
         StrVal(s) => srcs.push(s)
         _ => raise EvalError("label_join() src_label must be string")
       }
@@ -1193,7 +1589,7 @@ fn eval_function_call(
       }
       out.push({
         labels: vec[i].labels.set(dst, join_strings(vals, sep)),
-        ts_ms: vec[i].ts_ms,
+        ts_ms: eval_ts_ms,
         value: vec[i].value,
       })
     }
@@ -1205,7 +1601,17 @@ fn eval_function_call(
     if args.length() != 1 {
       raise EvalError(name + "() expects 1 argument")
     }
-    let vec = match eval_instant(tsdb, args[0], eval_ts_ms, lookback_ms~) {
+    let vec = match
+      eval_instant_ctx(
+        tsdb,
+        args[0],
+        eval_ts_ms,
+        lookback_ms,
+        eval_interval_ms,
+        range_mode,
+        q_start_ms,
+        q_end_ms,
+      ) {
       Vector(v) => v.copy()
       _ => raise EvalError(name + "() expects instant vector")
     }
@@ -1236,12 +1642,32 @@ fn eval_function_call(
     if args.length() < 1 {
       raise EvalError(name + "() expects at least 1 argument")
     }
-    let vec = match eval_instant(tsdb, args[0], eval_ts_ms, lookback_ms~) {
+    let vec = match
+      eval_instant_ctx(
+        tsdb,
+        args[0],
+        eval_ts_ms,
+        lookback_ms,
+        eval_interval_ms,
+        range_mode,
+        q_start_ms,
+        q_end_ms,
+      ) {
       Vector(v) => v
       _ => raise EvalError(name + "() expects instant vector")
     }
     let to_nearest = if name == "round" && args.length() == 2 {
-      match eval_instant(tsdb, args[1], eval_ts_ms, lookback_ms~) {
+      match
+        eval_instant_ctx(
+          tsdb,
+          args[1],
+          eval_ts_ms,
+          lookback_ms,
+          eval_interval_ms,
+          range_mode,
+          q_start_ms,
+          q_end_ms,
+        ) {
         Scalar(s) => s
         _ => 1.0
       }
@@ -1282,19 +1708,29 @@ fn eval_function_call(
 }
 
 ///|
-/// Evaluate a PromQL AST at a single instant timestamp (milliseconds).
-pub fn eval_instant(
+fn eval_instant_ctx(
   tsdb : Tsdb,
   expr : Expr,
   eval_ts_ms : Int64,
-  lookback_ms~ : Int64 = 300000L,
+  lookback_ms : Int64,
+  eval_interval_ms : Int64,
+  range_mode : RangeMode,
+  q_start_ms : Int64,
+  q_end_ms : Int64,
 ) -> Value raise EvalError {
   match expr {
     NumberLiteral(v) => Scalar(v)
     StringLiteral(s) => StrVal(s)
-    ParenExpr(inner) => eval_instant(tsdb, inner, eval_ts_ms, lookback_ms~)
+    ParenExpr(inner) =>
+      eval_instant_ctx(
+        tsdb, inner, eval_ts_ms, lookback_ms, eval_interval_ms, range_mode, q_start_ms,
+        q_end_ms,
+      )
     UnaryExpr(op, inner) => {
-      let v = eval_instant(tsdb, inner, eval_ts_ms, lookback_ms~)
+      let v = eval_instant_ctx(
+        tsdb, inner, eval_ts_ms, lookback_ms, eval_interval_ms, range_mode, q_start_ms,
+        q_end_ms,
+      )
       match op {
         Pos => v
         Neg =>
@@ -1305,7 +1741,7 @@ pub fn eval_instant(
               for i = 0; i < samples.length(); i = i + 1 {
                 out.push({
                   labels: samples[i].labels.drop("__name__"),
-                  ts_ms: samples[i].ts_ms,
+                  ts_ms: eval_ts_ms,
                   value: -samples[i].value,
                 })
               }
@@ -1317,10 +1753,7 @@ pub fn eval_instant(
       }
     }
     VectorSelector(metric, matchers, offset_ms, at_ms) => {
-      let base_ts = match at_ms {
-        Some(t) => t
-        None => eval_ts_ms
-      }
+      let base_ts = resolve_at_ts(at_ms, eval_ts_ms, q_start_ms, q_end_ms)
       let ref_ts = base_ts - offset_ms
       let min_ts = ref_ts - lookback_ms
       let matched = tsdb.select(metric, matchers)
@@ -1330,25 +1763,42 @@ pub fn eval_instant(
         let mut best : Sample? = None
         for j = 0; j < s.samples.length(); j = j + 1 {
           let pt = s.samples[j]
-          if pt.ts_ms > min_ts && pt.ts_ms <= ref_ts {
+          let in_win = match range_mode {
+            PromV3LeftOpen => pt.ts_ms > min_ts && pt.ts_ms <= ref_ts
+            PromV2Closed => pt.ts_ms >= min_ts && pt.ts_ms <= ref_ts
+          }
+          if in_win {
             best = Some(pt)
           }
         }
+        let mut latest_stale : Int64? = None
+        for j = 0; j < s.stale_ts.length(); j = j + 1 {
+          let st = s.stale_ts[j]
+          let in_win = match range_mode {
+            PromV3LeftOpen => st > min_ts && st <= ref_ts
+            PromV2Closed => st >= min_ts && st <= ref_ts
+          }
+          if in_win {
+            latest_stale = Some(st)
+          }
+        }
         match best {
-          Some(pt) =>
-            if !pt.value.is_nan() {
-              out.push({ labels: s.labels, ts_ms: eval_ts_ms, value: pt.value, })
+          Some(pt) => {
+            let is_stale = match latest_stale {
+              Some(st) => st >= pt.ts_ms
+              None => false
             }
+            if !is_stale {
+              out.push({ labels: s.labels, ts_ms: pt.ts_ms, value: pt.value, })
+            }
+          }
           None => ()
         }
       }
       Vector(out)
     }
     MatrixSelector(metric, matchers, range_ms, offset_ms, at_ms) => {
-      let base_ts = match at_ms {
-        Some(t) => t
-        None => eval_ts_ms
-      }
+      let base_ts = resolve_at_ts(at_ms, eval_ts_ms, q_start_ms, q_end_ms)
       let end_ts = base_ts - offset_ms
       let start_ts = end_ts - range_ms
       let matched = tsdb.select(metric, matchers)
@@ -1358,7 +1808,11 @@ pub fn eval_instant(
         let pts : Array[Sample] = []
         for j = 0; j < s.samples.length(); j = j + 1 {
           let pt = s.samples[j]
-          if pt.ts_ms >= start_ts && pt.ts_ms <= end_ts && !pt.value.is_nan() {
+          let in_win = match range_mode {
+            PromV3LeftOpen => pt.ts_ms > start_ts && pt.ts_ms <= end_ts
+            PromV2Closed => pt.ts_ms >= start_ts && pt.ts_ms <= end_ts
+          }
+          if in_win {
             pts.push(pt)
           }
         }
@@ -1369,18 +1823,46 @@ pub fn eval_instant(
       Matrix(out)
     }
     SubqueryExpr(inner, range_ms, step_ms, offset_ms, at_ms) => {
-      let base_ts = match at_ms {
-        Some(t) => t
-        None => eval_ts_ms
-      }
+      let base_ts = resolve_at_ts(at_ms, eval_ts_ms, q_start_ms, q_end_ms)
       let end_ts = base_ts - offset_ms
-      let start_ts = end_ts - range_ms
-      let step = if step_ms > 0L { step_ms } else { 60000L }
-      Matrix(eval_range(tsdb, inner, start_ts, end_ts, step, lookback_ms~))
+      let raw_start = end_ts - range_ms
+      let step = if step_ms > 0L {
+        step_ms
+      } else if eval_interval_ms > 0L {
+        eval_interval_ms
+      } else {
+        60000L
+      }
+      let aligned_start = match range_mode {
+        PromV3LeftOpen => ceil_to_step(raw_start + 1L, step)
+        PromV2Closed => ceil_to_step(raw_start, step)
+      }
+      let outer_start = if q_start_ms == unset_bound_sentinel {
+        eval_ts_ms
+      } else {
+        q_start_ms
+      }
+      let outer_end = if q_end_ms == unset_bound_sentinel {
+        eval_ts_ms
+      } else {
+        q_end_ms
+      }
+      Matrix(
+        eval_range_ctx(
+          tsdb, inner, aligned_start, end_ts, step, lookback_ms, eval_interval_ms,
+          range_mode, outer_start, outer_end,
+        ),
+      )
     }
     BinaryExpr(op, lhs_expr, rhs_expr, m) => {
-      let lv = eval_instant(tsdb, lhs_expr, eval_ts_ms, lookback_ms~)
-      let rv = eval_instant(tsdb, rhs_expr, eval_ts_ms, lookback_ms~)
+      let lv = eval_instant_ctx(
+        tsdb, lhs_expr, eval_ts_ms, lookback_ms, eval_interval_ms, range_mode, q_start_ms,
+        q_end_ms,
+      )
+      let rv = eval_instant_ctx(
+        tsdb, rhs_expr, eval_ts_ms, lookback_ms, eval_interval_ms, range_mode, q_start_ms,
+        q_end_ms,
+      )
       match (lv, rv) {
         (Scalar(a), Scalar(b)) => Scalar(eval_scalar_binop(op, a, b))
         (Vector(vs), Scalar(b)) => {
@@ -1458,31 +1940,46 @@ pub fn eval_instant(
       }
     }
     AggregateExpr(op, inner, param_expr, grouping) => {
-      let inner_val = eval_instant(tsdb, inner, eval_ts_ms, lookback_ms~)
+      let inner_val = eval_instant_ctx(
+        tsdb, inner, eval_ts_ms, lookback_ms, eval_interval_ms, range_mode, q_start_ms,
+        q_end_ms,
+      )
       let samples = match inner_val {
         Vector(v) => v
         _ => raise EvalError("aggregation requires an instant vector")
       }
       let param_val : Value? = match param_expr {
-        Some(pe) => Some(eval_instant(tsdb, pe, eval_ts_ms, lookback_ms~))
+        Some(pe) =>
+          Some(
+            eval_instant_ctx(
+              tsdb, pe, eval_ts_ms, lookback_ms, eval_interval_ms, range_mode, q_start_ms,
+              q_end_ms,
+            ),
+          )
         None => None
       }
       Vector(eval_aggregation(op, samples, param_val, grouping, eval_ts_ms))
     }
     CallExpr(name, args) =>
-      eval_function_call(tsdb, name, args, eval_ts_ms, lookback_ms)
+      eval_function_call(
+        tsdb, name, args, eval_ts_ms, lookback_ms, eval_interval_ms, range_mode,
+        q_start_ms, q_end_ms,
+      )
   }
 }
 
 ///|
-/// Evaluate a PromQL query across a time range [start_ms, end_ms] with step_ms.
-pub fn eval_range(
+fn eval_range_ctx(
   tsdb : Tsdb,
   expr : Expr,
   start_ms : Int64,
   end_ms : Int64,
   step_ms : Int64,
-  lookback_ms~ : Int64 = 300000L,
+  lookback_ms : Int64,
+  eval_interval_ms : Int64,
+  range_mode : RangeMode,
+  q_start_ms : Int64,
+  q_end_ms : Int64,
 ) -> Array[MatrixSeries] raise EvalError {
   if step_ms <= 0L {
     raise EvalError("step_ms must be positive")
@@ -1491,7 +1988,9 @@ pub fn eval_range(
   let out : Array[MatrixSeries] = []
   let mut t = start_ms
   while t <= end_ms {
-    let val = eval_instant(tsdb, expr, t, lookback_ms~)
+    let val = eval_instant_ctx(
+      tsdb, expr, t, lookback_ms, eval_interval_ms, range_mode, q_start_ms, q_end_ms,
+    )
     let pts : Array[VectorSample] = match val {
       Vector(v) => v
       Scalar(x) => [{ labels: Labels::empty(), ts_ms: t, value: x, }]
@@ -1520,13 +2019,57 @@ pub fn eval_range(
 }
 
 ///|
+/// Evaluate a PromQL AST at a single instant timestamp (milliseconds).
+/// Defaults to Prometheus v3.0 left-open, right-closed `(start, end]` semantics (`PromV3LeftOpen`).
+pub fn eval_instant(
+  tsdb : Tsdb,
+  expr : Expr,
+  eval_ts_ms : Int64,
+  lookback_ms~ : Int64 = 300000L,
+  eval_interval_ms~ : Int64 = 60000L,
+  range_mode~ : RangeMode = PromV3LeftOpen,
+) -> Value raise EvalError {
+  eval_instant_ctx(
+    tsdb, expr, eval_ts_ms, lookback_ms, eval_interval_ms, range_mode, eval_ts_ms,
+    eval_ts_ms,
+  )
+}
+
+///|
+/// Evaluate a PromQL query across a time range [start_ms, end_ms] with step_ms.
+pub fn eval_range(
+  tsdb : Tsdb,
+  expr : Expr,
+  start_ms : Int64,
+  end_ms : Int64,
+  step_ms : Int64,
+  lookback_ms~ : Int64 = 300000L,
+  eval_interval_ms~ : Int64 = 60000L,
+  range_mode~ : RangeMode = PromV3LeftOpen,
+) -> Array[MatrixSeries] raise EvalError {
+  eval_range_ctx(
+    tsdb, expr, start_ms, end_ms, step_ms, lookback_ms, eval_interval_ms, range_mode,
+    start_ms, end_ms,
+  )
+}
+
+///|
 /// Convenience helper: parse + evaluate a PromQL query string in one step.
 pub fn query_instant(
   tsdb : Tsdb,
   promql : String,
   eval_ts_ms : Int64,
   lookback_ms~ : Int64 = 300000L,
+  eval_interval_ms~ : Int64 = 60000L,
+  range_mode~ : RangeMode = PromV3LeftOpen,
 ) -> Value raise {
   let ast = parse(promql)
-  eval_instant(tsdb, ast, eval_ts_ms, lookback_ms~)
+  eval_instant(
+    tsdb,
+    ast,
+    eval_ts_ms,
+    lookback_ms~,
+    eval_interval_ms~,
+    range_mode~,
+  )
 }

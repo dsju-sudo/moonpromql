@@ -224,16 +224,31 @@ fn Parser::parse_modifiers(self : Parser) -> (Int64, Int64?) raise ParseError {
   while true {
     if self.peek().kind == At {
       let _ = self.advance()
+      let sign = if self.peek().kind == Sub {
+        let _ = self.advance()
+        -1.0
+      } else if self.peek().kind == Add {
+        let _ = self.advance()
+        1.0
+      } else {
+        1.0
+      }
       match self.peek().kind {
         Number(n) => {
           let _ = self.advance()
-          at_ms = Some((n * 1000.0).to_int64())
+          at_ms = Some((sign * n * 1000.0).to_int64())
         }
-        Ident(s) if to_lower_ascii(s) == "start" || to_lower_ascii(s) == "end" => {
+        Ident(s) if to_lower_ascii(s) == "start" => {
           let _ = self.advance()
-          self.expect(LParen, "expected '(' after @ start/end")
-          self.expect(RParen, "expected ')' after @ start/end")
-          at_ms = Some(0L)
+          self.expect(LParen, "expected '(' after @ start")
+          self.expect(RParen, "expected ')' after @ start")
+          at_ms = Some(at_start_sentinel)
+        }
+        Ident(s) if to_lower_ascii(s) == "end" => {
+          let _ = self.advance()
+          self.expect(LParen, "expected '(' after @ end")
+          self.expect(RParen, "expected ')' after @ end")
+          at_ms = Some(at_end_sentinel)
         }
         _ => raise ParseError(self.peek().pos, "expected timestamp after '@'")
       }

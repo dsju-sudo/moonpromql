@@ -94,7 +94,22 @@ test "deriv, changes, idelta, and multi-step eval_range" {
     }
     _ => fail("expected vector")
   }
+  // Under Prometheus v3.0 left-open `(0m, 4m]`, 4 samples {380, 260, 140, 20} => 3 value changes
   match @moonpromql.query_instant(db, "changes(queue_depth[4m])", 240000L) {
+    @moonpromql.Vector(vs) => {
+      assert_eq(vs.length(), 1)
+      assert_true((vs[0].value - 3.0).abs() < 1.0e-6)
+    }
+    _ => fail("expected vector")
+  }
+  // Under Prometheus v2 closed `[0m, 4m]`, 5 samples {500, 380, 260, 140, 20} => 4 value changes
+  match
+    @moonpromql.query_instant(
+      db,
+      "changes(queue_depth[4m])",
+      240000L,
+      range_mode=@moonpromql.PromV2Closed,
+    ) {
     @moonpromql.Vector(vs) => {
       assert_eq(vs.length(), 1)
       assert_true((vs[0].value - 4.0).abs() < 1.0e-6)

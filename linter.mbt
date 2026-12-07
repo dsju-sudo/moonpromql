@@ -276,6 +276,7 @@ pub(all) struct AlertRule {
 pub(all) struct AlertInstance {
   rule_name : String
   labels : Labels
+  annotations : Labels
   state : AlertState
   active_since_ms : Int64
   value : Double
@@ -290,15 +291,65 @@ pub(all) struct AlertStepSnapshot {
 }
 
 ///|
+/// Expand basic Prometheus rule templates (`{{ $labels.<name> }}` and `{{ $value }}`).
+fn render_alert_template(
+  tmpl : String,
+  sample_labels : Labels,
+  sample_val : Double,
+) -> String {
+  if !tmpl.contains("{{") {
+    return tmpl
+  }
+  let chars = tmpl.to_array()
+  let len = chars.length()
+  let buf = StringBuilder()
+  let mut i = 0
+  while i < len {
+    if i + 1 < len && chars[i] == '{' && chars[i + 1] == '{' {
+      let mut close = -1
+      let mut j = i + 2
+      while j + 1 < len {
+        if chars[j] == '}' && chars[j + 1] == '}' {
+          close = j
+          break
+        }
+        j = j + 1
+      }
+      if close > 0 {
+        let expr = String::from_array(chars[i + 2:close]).trim().to_owned()
+        if expr == "$value" {
+          buf.write_string(sample_val.to_string())
+        } else if expr.has_prefix("$labels.") {
+          let lbl_name = String::from_array(expr.to_array()[8:])
+          buf.write_string(sample_labels.get(lbl_name))
+        } else {
+          buf.write_string(String::from_array(chars[i:close + 2]))
+        }
+        i = close + 2
+        continue
+      }
+    }
+    buf.write_char(chars[i])
+    i = i + 1
+  }
+  buf.to_string()
+}
+
+///|
 /// Simulate Prometheus alerting rules over [start_ms, end_ms] at step_ms intervals,
-/// implementing exact `for:` Pending -> Firing state transitions.
+/// implementing exact `for:` Inactive -> Pending -> Firing state transitions.
 pub fn eval_alert_rules(
   tsdb : Tsdb,
   rules : Array[AlertRule],
   start_ms : Int64,
   end_ms : Int64,
   step_ms : Int64,
+  lookback_ms~ : Int64 = 300000L,
+  range_mode~ : RangeMode = PromV3LeftOpen,
 ) -> Array[AlertStepSnapshot] raise {
+  if step_ms <= 0L {
+    raise EvalError("step_ms must be positive")
+  }
   // Parse all rules upfront
   let parsed : Array[Expr] = []
   for i = 0; i < rules.length(); i = i + 1 {
@@ -319,7 +370,14 @@ pub fn eval_alert_rules(
 
     for r = 0; r < rules.length(); r = r + 1 {
       let rule = rules[r]
-      let val = eval_instant(tsdb, parsed[r], t)
+      let val = eval_instant(
+        tsdb,
+        parsed[r],
+        t,
+        lookback_ms~,
+        eval_interval_ms=step_ms,
+        range_mode~,
+      )
       let samples : Array[VectorSample] = match val {
         Vector(v) => v
         Scalar(x) => [{ labels: Labels::empty(), ts_ms: t, value: x, }]
@@ -328,11 +386,31 @@ pub fn eval_alert_rules(
 
       for i = 0; i < samples.length(); i = i + 1 {
         let s = samples[i]
-        let mut lbl = s.labels.drop("__name__").set("alertname", rule.name)
+        let base_lbl = s.labels.drop("__name__")
+        let mut lbl = base_lbl.set("alertname", rule.name)
         for k = 0; k < rule.labels.length(); k = k + 1 {
-          lbl = lbl.set(rule.labels[k].0, rule.labels[k].1)
+          let rendered_v = render_alert_template(
+            rule.labels[k].1,
+            base_lbl,
+            s.value,
+          )
+          lbl = lbl.set(rule.labels[k].0, rendered_v)
         }
+        let ann_pairs : Array[(String, String)] = []
+        for k = 0; k < rule.annotations.length(); k = k + 1 {
+          let rendered_a = render_alert_template(
+            rule.annotations[k].1,
+            base_lbl,
+            s.value,
+          )
+          ann_pairs.push((rule.annotations[k].0, rendered_a))
+        }
+        let ann = Labels::from_pairs(ann_pairs)
+
         let key = rule.name + "|" + lbl.signature()
+        if next_keys.contains(key) {
+          continue
+        }
         // Check if active in previous tick
         let mut since = t
         for j = 0; j < active_keys.length(); j = j + 1 {
@@ -352,6 +430,7 @@ pub fn eval_alert_rules(
         let inst : AlertInstance = {
           rule_name: rule.name,
           labels: lbl,
+          annotations: ann,
           state,
           active_since_ms: since,
           value: s.value,
@@ -370,4 +449,43 @@ pub fn eval_alert_rules(
     t = t + step_ms
   }
   timeline
+}
+
+///|
+/// Materialize Prometheus built-in `ALERTS` (`alertstate="pending"|"firing"`) and
+/// `ALERTS_FOR_STATE` series into `tsdb` from evaluated alert snapshots, matching
+/// upstream `rules/alerting.go` & `promtool test rules`.
+pub fn materialize_alerts_series(
+  tsdb : Tsdb,
+  snaps : Array[AlertStepSnapshot],
+) -> Unit {
+  for i = 0; i < snaps.length(); i = i + 1 {
+    let snap = snaps[i]
+    for p = 0; p < snap.pending.length(); p = p + 1 {
+      let inst = snap.pending[p]
+      let al_lbl = inst.labels
+        .set("__name__", "ALERTS")
+        .set("alertstate", "pending")
+      let fs_lbl = inst.labels.set("__name__", "ALERTS_FOR_STATE")
+      tsdb.add_sample(al_lbl, snap.ts_ms, 1.0)
+      tsdb.add_sample(
+        fs_lbl,
+        snap.ts_ms,
+        inst.active_since_ms.to_double() / 1000.0,
+      )
+    }
+    for f = 0; f < snap.firing.length(); f = f + 1 {
+      let inst = snap.firing[f]
+      let al_lbl = inst.labels
+        .set("__name__", "ALERTS")
+        .set("alertstate", "firing")
+      let fs_lbl = inst.labels.set("__name__", "ALERTS_FOR_STATE")
+      tsdb.add_sample(al_lbl, snap.ts_ms, 1.0)
+      tsdb.add_sample(
+        fs_lbl,
+        snap.ts_ms,
+        inst.active_since_ms.to_double() / 1000.0,
+      )
+    }
+  }
 }

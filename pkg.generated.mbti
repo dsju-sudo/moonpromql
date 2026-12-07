@@ -8,13 +8,13 @@ import {
 // Values
 pub fn analyze_complexity(Expr) -> QueryComplexity
 
-pub fn eval_alert_rules(Tsdb, Array[AlertRule], Int64, Int64, Int64) -> Array[AlertStepSnapshot] raise
+pub fn eval_alert_rules(Tsdb, Array[AlertRule], Int64, Int64, Int64, lookback_ms? : Int64, range_mode? : RangeMode) -> Array[AlertStepSnapshot] raise
 
-pub fn eval_instant(Tsdb, Expr, Int64, lookback_ms? : Int64) -> Value raise EvalError
+pub fn eval_instant(Tsdb, Expr, Int64, lookback_ms? : Int64, eval_interval_ms? : Int64, range_mode? : RangeMode) -> Value raise EvalError
 
-pub fn eval_range(Tsdb, Expr, Int64, Int64, Int64, lookback_ms? : Int64) -> Array[MatrixSeries] raise EvalError
+pub fn eval_range(Tsdb, Expr, Int64, Int64, Int64, lookback_ms? : Int64, eval_interval_ms? : Int64, range_mode? : RangeMode) -> Array[MatrixSeries] raise EvalError
 
-pub fn eval_recording_rules(Tsdb, String, Array[RecordingRule], Int64, Int64, Int64) -> RuleGroupResult raise
+pub fn eval_recording_rules(Tsdb, String, Array[RecordingRule], Int64, Int64, Int64, lookback_ms? : Int64, range_mode? : RangeMode) -> RuleGroupResult raise
 
 pub fn format_duration(Int64) -> String
 
@@ -26,6 +26,8 @@ pub fn lint_findings_to_json(Array[LintFinding]) -> String
 
 pub fn lint_query(String) -> Array[LintFinding] raise ParseError
 
+pub fn materialize_alerts_series(Tsdb, Array[AlertStepSnapshot]) -> Unit
+
 pub fn optimize_expr(Expr) -> Expr
 
 pub fn parse(String) -> Expr raise ParseError
@@ -34,15 +36,15 @@ pub fn parse_duration_str(String) -> Int64 raise ParseError
 
 pub fn parse_promtool_yaml(String) -> YamlRuleSuite raise ParseError
 
-pub fn query_instant(Tsdb, String, Int64, lookback_ms? : Int64) -> Value raise
+pub fn query_instant(Tsdb, String, Int64, lookback_ms? : Int64, eval_interval_ms? : Int64, range_mode? : RangeMode) -> Value raise
 
 pub fn regex_full_match(String, String) -> Bool
 
 pub fn regex_replace_full(String, String, String) -> String?
 
-pub fn run_promtool_yaml(String, String) -> RuleTestReport raise
+pub fn run_promtool_yaml(String, String, lookback_ms? : Int64, range_mode? : RangeMode) -> RuleTestReport raise
 
-pub fn run_rule_test_spec(RuleTestSpec) -> RuleTestReport raise
+pub fn run_rule_test_spec(RuleTestSpec, eval_interval_ms? : Int64, lookback_ms? : Int64, range_mode? : RangeMode) -> RuleTestReport raise
 
 pub fn tokenize(String) -> Array[Token] raise ParseError
 
@@ -83,6 +85,7 @@ pub fn AggOp::keyword(Self) -> String
 pub(all) struct AlertInstance {
   rule_name : String
   labels : Labels
+  annotations : Labels
   state : AlertState
   active_since_ms : Int64
   value : Double
@@ -203,6 +206,7 @@ pub(all) struct Labels {
 pub fn Labels::drop(Self, String) -> Self
 pub fn Labels::empty() -> Self
 pub fn Labels::from_pairs(Array[(String, String)]) -> Self
+pub fn Labels::from_prom_selector(String) -> Self raise ParseError
 pub fn Labels::get(Self, String) -> String
 pub fn Labels::keep_only(Self, Array[String]) -> Self
 pub fn Labels::matches(Self, String, Array[LabelMatcher]) -> Bool
@@ -251,6 +255,12 @@ pub(all) struct QueryComplexity {
 }
 
 #derive(Eq, @debug.Debug)
+pub(all) enum RangeMode {
+  PromV3LeftOpen
+  PromV2Closed
+}
+
+#derive(Eq, @debug.Debug)
 pub(all) struct RecordingRule {
   record : String
   expr_str : String
@@ -293,6 +303,7 @@ pub(all) struct Sample {
 pub(all) struct Series {
   labels : Labels
   samples : Array[Sample]
+  stale_ts : Array[Int64]
 }
 
 #derive(Eq, @debug.Debug)
@@ -339,6 +350,7 @@ pub struct Tsdb {
 }
 pub fn Tsdb::add_sample(Self, Labels, Int64, Double) -> Unit
 pub fn Tsdb::add_series(Self, Labels, Array[Sample]) -> Unit
+pub fn Tsdb::add_stale_markers(Self, Labels, Array[Int64]) -> Unit
 pub fn Tsdb::load_prom_series(Self, Int64, String) -> Unit raise ParseError
 pub fn Tsdb::new() -> Self
 pub fn Tsdb::select(Self, String, Array[LabelMatcher]) -> Array[Series]
@@ -380,6 +392,13 @@ pub(all) struct YamlAlertExpectation {
   eval_time_ms : Int64
   expected_count : Int32
   required_labels : Array[(String, String)]
+  expected_alerts : Array[YamlExpectedAlert]
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct YamlExpectedAlert {
+  exp_labels : Array[(String, String)]
+  exp_annotations : Array[(String, String)]
 }
 
 #derive(Eq, @debug.Debug)
@@ -388,6 +407,16 @@ pub(all) struct YamlRuleSuite {
   series_interval_ms : Int64
   recording_rules : Array[RecordingRule]
   alert_rules : Array[AlertRule]
+  input_series : Array[String]
+  expr_tests : Array[ExprTestCase]
+  alert_tests : Array[YamlAlertExpectation]
+  test_groups : Array[YamlTestGroup]
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct YamlTestGroup {
+  name : String
+  series_interval_ms : Int64
   input_series : Array[String]
   expr_tests : Array[ExprTestCase]
   alert_tests : Array[YamlAlertExpectation]

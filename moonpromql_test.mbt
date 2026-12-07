@@ -143,7 +143,7 @@ test "rate, increase, and counter reset handling" {
     _ => fail("expected vector")
   }
 
-  // Counter reset: 100 -> 200 -> 50 -> 150 (total increase = (200-100) + 50 + (150-50) = 250)
+  // Counter reset: 100 -> 200 -> 50 -> 150 at t=0m, 1m, 2m, 3m
   db.load_prom_series(60000L, "reqs_total{job=\"restarted\"} 100 200 50 150")
   match
     @moonpromql.query_instant(
@@ -155,9 +155,24 @@ test "rate, increase, and counter reset handling" {
     }
     _ => fail("expected vector")
   }
+  // Prometheus v3.0 left-open `(0m, 3m]` selects {1m:200, 2m:50, 3m:150} => increase 150 over 120s extrapolated to 180s = 225.0
   match
     @moonpromql.query_instant(
       db, "increase(reqs_total{job=\"restarted\"}[3m])", 180000L,
+    ) {
+    @moonpromql.Vector(vs) => {
+      assert_eq(vs.length(), 1)
+      assert_approx(vs[0].value, 225.0)
+    }
+    _ => fail("expected vector")
+  }
+  // Legacy Prometheus v2.x closed `[0m, 3m]` includes t=0m (100) => (200-100)+50+(150-50) = 250.0
+  match
+    @moonpromql.query_instant(
+      db,
+      "increase(reqs_total{job=\"restarted\"}[3m])",
+      180000L,
+      range_mode=@moonpromql.PromV2Closed,
     ) {
     @moonpromql.Vector(vs) => {
       assert_eq(vs.length(), 1)
@@ -320,7 +335,22 @@ test "label_replace, label_join, absent, over_time and subqueries" {
     _ => fail("expected vector")
   }
 
+  // Prometheus v3.0 left-open `(0m, 3m]` selects 3 samples {1m:1, 2m:0, 3m:1} => avg = 2/3
   match @moonpromql.query_instant(db, "avg_over_time(up[3m])", 180000L) {
+    @moonpromql.Vector(vs) => {
+      assert_eq(vs.length(), 1)
+      assert_approx(vs[0].value, 2.0 / 3.0)
+    }
+    _ => fail("expected vector")
+  }
+  // Legacy Prometheus v2.x closed `[0m, 3m]` selects 4 samples {0m:1, 1m:1, 2m:0, 3m:1} => avg = 0.75
+  match
+    @moonpromql.query_instant(
+      db,
+      "avg_over_time(up[3m])",
+      180000L,
+      range_mode=@moonpromql.PromV2Closed,
+    ) {
     @moonpromql.Vector(vs) => {
       assert_eq(vs.length(), 1)
       assert_approx(vs[0].value, 0.75)

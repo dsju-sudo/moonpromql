@@ -49,7 +49,59 @@ pub(all) struct RuleTestReport {
 }
 
 ///|
-pub fn run_rule_test_spec(spec : RuleTestSpec) -> RuleTestReport raise {
+fn sample_labels_match(actual : Labels, expected_prom : String) -> Bool {
+  let parsed : Labels? = Some(Labels::from_prom_selector(expected_prom)) catch {
+    _ => None
+  }
+  match parsed {
+    Some(exp_lbl) => actual == exp_lbl
+    None => actual.to_prom_string() == expected_prom
+  }
+}
+
+///|
+fn float_values_match(actual : Double, expected : Double, tol : Double) -> Bool {
+  if expected.is_nan() {
+    actual.is_nan()
+  } else if expected.is_pos_inf() {
+    actual.is_pos_inf()
+  } else if expected.is_neg_inf() {
+    actual.is_neg_inf()
+  } else {
+    !actual.is_nan() && (actual - expected).abs() <= tol
+  }
+}
+
+///|
+/// Find the latest alert snapshot evaluated at or before `eval_time_ms`
+/// (matching Prometheus `promtool test rules` behavior when `eval_time` falls between ticks).
+fn snapshot_at_or_before(
+  snaps : Array[AlertStepSnapshot],
+  eval_time_ms : Int64,
+) -> AlertStepSnapshot? {
+  let mut best : AlertStepSnapshot? = None
+  for i = 0; i < snaps.length(); i = i + 1 {
+    if snaps[i].ts_ms <= eval_time_ms {
+      best = Some(snaps[i])
+    } else {
+      break
+    }
+  }
+  best
+}
+
+///|
+pub fn run_rule_test_spec(
+  spec : RuleTestSpec,
+  eval_interval_ms~ : Int64 = 0L,
+  lookback_ms~ : Int64 = 300000L,
+  range_mode~ : RangeMode = PromV3LeftOpen,
+) -> RuleTestReport raise {
+  let eval_step = if eval_interval_ms > 0L {
+    eval_interval_ms
+  } else {
+    spec.interval_ms
+  }
   let db = Tsdb::new()
   for i = 0; i < spec.input_series.length(); i = i + 1 {
     db.load_prom_series(spec.interval_ms, spec.input_series[i])
@@ -75,7 +127,9 @@ pub fn run_rule_test_spec(spec : RuleTestSpec) -> RuleTestReport raise {
       spec.recording_rules,
       0L,
       max_ts,
-      spec.interval_ms,
+      eval_step,
+      lookback_ms~,
+      range_mode~,
     )
   }
 
@@ -86,17 +140,27 @@ pub fn run_rule_test_spec(spec : RuleTestSpec) -> RuleTestReport raise {
   // 1. Run PromQL expression assertions
   for i = 0; i < spec.expr_tests.length(); i = i + 1 {
     let tc = spec.expr_tests[i]
-    let val = query_instant(db, tc.expr, tc.eval_time_ms)
+    let val = query_instant(
+      db,
+      tc.expr,
+      tc.eval_time_ms,
+      lookback_ms~,
+      eval_interval_ms=eval_step,
+      range_mode~,
+    )
     match val {
       Vector(vs) => {
         let mut ok = vs.length() == tc.expected.length()
         if ok {
+          let used : Array[Bool] = Array::make(vs.length(), false)
           for e = 0; e < tc.expected.length(); e = e + 1 {
             let exp = tc.expected[e]
             let mut found = false
             for a = 0; a < vs.length(); a = a + 1 {
-              if vs[a].labels.to_prom_string() == exp.labels_prom &&
-                (vs[a].value - exp.value).abs() <= tc.tolerance {
+              if !used[a] &&
+                sample_labels_match(vs[a].labels, exp.labels_prom) &&
+                float_values_match(vs[a].value, exp.value, tc.tolerance) {
+                used[a] = true
                 found = true
                 break
               }
@@ -136,7 +200,7 @@ pub fn run_rule_test_spec(spec : RuleTestSpec) -> RuleTestReport raise {
       }
       Scalar(v) =>
         if tc.expected.length() == 1 &&
-          (v - tc.expected[0].value).abs() <= tc.tolerance {
+          float_values_match(v, tc.expected[0].value, tc.tolerance) {
           passed = passed + 1
         } else {
           failed = failed + 1
@@ -156,20 +220,21 @@ pub fn run_rule_test_spec(spec : RuleTestSpec) -> RuleTestReport raise {
       spec.alert_rules,
       0L,
       max_ts,
-      spec.interval_ms,
+      eval_step,
+      lookback_ms~,
+      range_mode~,
     )
     for i = 0; i < spec.alert_tests.length(); i = i + 1 {
       let at = spec.alert_tests[i]
       let mut actual_count = 0
-      for s = 0; s < snaps.length(); s = s + 1 {
-        if snaps[s].ts_ms == at.eval_time_ms {
-          for f = 0; f < snaps[s].firing.length(); f = f + 1 {
-            if snaps[s].firing[f].rule_name == at.alertname {
+      match snapshot_at_or_before(snaps, at.eval_time_ms) {
+        Some(snap) =>
+          for f = 0; f < snap.firing.length(); f = f + 1 {
+            if snap.firing[f].rule_name == at.alertname {
               actual_count = actual_count + 1
             }
           }
-          break
-        }
+        None => ()
       }
       if actual_count == at.expected_firing_count {
         passed = passed + 1
