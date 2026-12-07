@@ -211,14 +211,12 @@
 
     const PRESETS = [
       {
-        label: '🔥 API 5xx Error Ratio (SLO)',
-        evalMin: 10,
-        query: 'sum by (job) (rate(http_requests_total{code=~"5.."}[5m])) / sum by (job) (rate(http_requests_total[5m]))',
+        label: '🔥 Unified SLO Range + Alert (Prom v3.0)',
+        evalMin: 8,
+        query: 'sum by (job) (rate(http_requests_total{code="500"}[2m])) / sum by (job) (rate(http_requests_total[2m]))',
         series: [
-          'http_requests_total{job="api", code="200"} 0+90x10',
-          'http_requests_total{job="api", code="500"} 0+10x10',
-          'http_requests_total{job="checkout", code="200"} 0+95x10',
-          'http_requests_total{job="checkout", code="503"} 0+5x10',
+          'http_requests_total{job="checkout", code="200"} 1000 1095 1190 1270 1365 1445 1525 1605 1700',
+          'http_requests_total{job="checkout", code="500"} 100 105 110 130 135 155 175 195 200',
         ].join('\n'),
       },
       {
@@ -272,41 +270,54 @@
 groups:
   - name: checkout_slo_alerts
     rules:
-      - record: job:http_err_ratio:rate5m
-        expr: sum by (job) (rate(http_requests_total{code="500"}[5m])) / sum by (job) (rate(http_requests_total[5m]))
-      - alert: HighErrorRatio
-        expr: job:http_err_ratio:rate5m > 0.1
+      - record: job:http_err_ratio:rate2m
+        expr: sum by (job) (rate(http_requests_total{code="500"}[2m])) / sum by (job) (rate(http_requests_total[2m]))
+      - alert: CheckoutHighErrorRatio
+        expr: job:http_err_ratio:rate2m > 0.10
         for: 2m
         labels:
           severity: critical
           team: sre
         annotations:
-          summary: "Checkout 5xx ratio exceeded 10%"
+          summary: "Checkout 5xx ratio exceeded 10% on {{ $labels.job }}"
 
 tests:
   - interval: 1m
     input_series:
       - series: 'http_requests_total{job="checkout", code="200"}'
-        values: '0+80x10'
+        values: '1000 1095 1190 1270 1365 1445 1525 1605 1700'
       - series: 'http_requests_total{job="checkout", code="500"}'
-        values: '0+20x10'
+        values: '100 105 110 130 135 155 175 195 200'
     promql_expr_test:
-      - expr: job:http_err_ratio:rate5m
-        eval_time: 10m
+      - expr: job:http_err_ratio:rate2m
+        eval_time: 4m
         exp_samples:
-          - labels: 'job:http_err_ratio:rate5m{job="checkout"}'
-            value: 0.2
+          - labels: 'job:http_err_ratio:rate2m{job="checkout"}'
+            value: 0.05
+      - expr: job:http_err_ratio:rate2m
+        eval_time: 7m
+        exp_samples:
+          - labels: 'job:http_err_ratio:rate2m{job="checkout"}'
+            value: 0.20
     alert_rule_test:
-      - eval_time: 1m
-        alertname: HighErrorRatio
+      - alertname: CheckoutHighErrorRatio
+        eval_time: 5m
         exp_alerts: []
-      - eval_time: 10m
-        alertname: HighErrorRatio
+      - alertname: CheckoutHighErrorRatio
+        eval_time: 6m
+        exp_alerts: []
+      - alertname: CheckoutHighErrorRatio
+        eval_time: 7m
         exp_alerts:
           - exp_labels:
               severity: critical
               team: sre
-              job: checkout`;
+              job: checkout
+            exp_annotations:
+              summary: "Checkout 5xx ratio exceeded 10% on checkout"
+      - alertname: CheckoutHighErrorRatio
+        eval_time: 8m
+        exp_alerts: []`;
 
     const $ = (id) => document.getElementById(id);
     const PALETTE = ['#38bdf8', '#a855f7', '#22c55e', '#f59e0b', '#f43f5e', '#14b8a6'];
